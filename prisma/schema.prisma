@@ -1,0 +1,208 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RoomStatus {
+  WAITING
+  IN_PROGRESS
+  COMPLETED
+  ABANDONED
+}
+
+enum MatchStatus {
+  WAITING_FOR_PLAYERS
+  ROUND_ACTIVE
+  ROUND_END
+  COMPLETED
+}
+
+enum RoundStatus {
+  PENDING
+  ACTIVE
+  COMPLETED
+}
+
+enum ActiveStack {
+  HAND
+  FOOT
+  FINISHED
+}
+
+enum TurnPhase {
+  WAITING_FOR_DRAW
+  AFTER_DRAW
+  MELDING
+  MUST_DISCARD
+  ROUND_COMPLETE
+}
+
+enum GameEventType {
+  ROOM_JOINED
+  MATCH_STARTED
+  TURN_CHANGED
+  CARD_DRAWN
+  DISCARD_PICKED_UP
+  MELD_PLAYED
+  CARD_DISCARDED
+  FOOT_PICKED_UP
+  RED_BOOK_COMPLETED
+  ROUND_ENDED
+  MATCH_ENDED
+  PLAYER_DISCONNECTED
+  PLAYER_RECONNECTED
+}
+
+model Player {
+  id                 String              @id @default(cuid())
+  displayName        String
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  roomSeats          RoomSeat[]
+  matchScores        MatchScore[]
+  roundPlayerStates  RoundPlayerState[]
+  gameEvents         GameEvent[]
+  connectionSessions ConnectionSession[]
+  wonMatches         Match[]             @relation("MatchWinner")
+}
+
+model Room {
+  id                 String              @id @default(cuid())
+  code               String              @unique
+  status             RoomStatus          @default(WAITING)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  matchId            String?             @unique
+  match              Match?              @relation(fields: [matchId], references: [id])
+  seats              RoomSeat[]
+  connectionSessions ConnectionSession[]
+}
+
+model RoomSeat {
+  id         String   @id @default(cuid())
+  roomId     String
+  playerId   String
+  seatIndex  Int
+  isConnected Boolean @default(true)
+  lastSeenAt DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+  room       Room     @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  player     Player   @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([roomId, seatIndex])
+  @@unique([roomId, playerId])
+}
+
+model Match {
+  id                 String              @id @default(cuid())
+  status             MatchStatus         @default(WAITING_FOR_PLAYERS)
+  currentRoundNumber Int                 @default(1)
+  currentTurnSeat    Int? 
+  winnerPlayerId     String?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+  room               Room?
+  winnerPlayer       Player?             @relation("MatchWinner", fields: [winnerPlayerId], references: [id])
+  scores             MatchScore[]
+  rounds             Round[]
+  gameEvents         GameEvent[]
+}
+
+model MatchScore {
+  id         String   @id @default(cuid())
+  matchId     String
+  playerId     String
+  totalScore   Int     @default(0)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  match        Match    @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  player       Player   @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, playerId])
+}
+
+model Round {
+  id               String             @id @default(cuid())
+  matchId          String
+  roundNumber      Int
+  status           RoundStatus        @default(PENDING)
+  openingThreshold Int
+  activeSeat       Int?
+  startedAt        DateTime?
+  endedAt          DateTime?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  match            Match              @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  playerStates     RoundPlayerState[]
+  roundState       RoundState?
+  gameEvents       GameEvent[]
+
+  @@unique([matchId, roundNumber])
+}
+
+model RoundPlayerState {
+  id              String      @id @default(cuid())
+  roundId         String
+  playerId        String
+  seatIndex       Int
+  hasOpened       Boolean     @default(false)
+  hasRedBook      Boolean     @default(false)
+  handCount       Int
+  footCount       Int
+  activeStack     ActiveStack @default(HAND)
+  roundScoreDelta Int         @default(0)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  round           Round       @relation(fields: [roundId], references: [id], onDelete: Cascade)
+  player          Player      @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([roundId, playerId])
+  @@unique([roundId, seatIndex])
+}
+
+model RoundState {
+  id              String    @id @default(cuid())
+  roundId         String    @unique
+  drawPile        Json
+  discardPile     Json
+  playerZones     Json
+  currentTurnSeat Int
+  turnPhase       TurnPhase
+  lastActionAt    DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  round           Round     @relation(fields: [roundId], references: [id], onDelete: Cascade)
+}
+
+model GameEvent {
+  id        String        @id @default(cuid())
+  matchId    String
+  roundId    String?
+  playerId   String?
+  type       GameEventType
+  payload    Json
+  createdAt  DateTime      @default(now())
+  match      Match         @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  round      Round?        @relation(fields: [roundId], references: [id], onDelete: SetNull)
+  player     Player?       @relation(fields: [playerId], references: [id], onDelete: SetNull)
+}
+
+model ConnectionSession {
+  id              String    @id @default(cuid())
+  playerId        String
+  roomId          String
+  socketId        String    @unique
+  connectedAt     DateTime  @default(now())
+  disconnectedAt  DateTime?
+  lastHeartbeatAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  player          Player    @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  room            Room      @relation(fields: [roomId], references: [id], onDelete: Cascade)
+}
+
