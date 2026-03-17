@@ -14,7 +14,7 @@ export function getSocketClient() {
   if (!window.__hnfSocket) {
     window.__hnfSocket = io({
       path: "/socket.io",
-      transports: ["websocket"],
+      transports: ["websocket", "polling"],
     });
   }
 

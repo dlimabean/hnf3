@@ -74,6 +74,7 @@ export function createInitialRoundState(): RoundStateSnapshot {
       hasOpened: false,
       openingPointsThisTurn: 0,
       hasPickedUpDiscardThisTurn: false,
+      meldHistoryThisTurn: [],
       pendingDiscardPickup: null,
     };
   }

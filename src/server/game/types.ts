@@ -40,6 +40,25 @@ export interface MeldState {
   isRedBook: boolean;
 }
 
+export interface MeldHistoryEntry {
+  cardIds: string[];
+  rank: Rank;
+  naturalCount: number;
+  wildCount: number;
+  selectedPoints: number;
+  sourceStackKey: "handCards" | "footCards";
+  hasOpenedBefore: boolean;
+  openingPointsBefore: number;
+  pendingDiscardPickupBefore: null | {
+    rank: Rank;
+    topCardId: string;
+  };
+  hasPickedUpDiscardThisTurnBefore: boolean;
+  redBooksBefore: Rank[];
+  activeStackBefore: "HAND" | "FOOT" | "FINISHED";
+  hasRedBookBefore: boolean;
+}
+
 export interface PlayerZoneState {
   handCards: GameCard[];
   footCards: GameCard[];
@@ -48,6 +67,7 @@ export interface PlayerZoneState {
   hasOpened: boolean;
   openingPointsThisTurn: number;
   hasPickedUpDiscardThisTurn: boolean;
+  meldHistoryThisTurn: MeldHistoryEntry[];
   pendingDiscardPickup: null | {
     rank: Rank;
     topCardId: string;

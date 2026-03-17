@@ -10,17 +10,19 @@ import {
 import { prisma } from "@/lib/prisma";
 import { GAME_CONFIG } from "@/server/game/config";
 import { createInitialRoundState, getOpeningThreshold } from "@/server/game/setup";
-import type { GameCard, MeldState, PlayerZoneState, RoundStateSnapshot } from "@/server/game/types";
+import type { GameCard, MeldState, PlayerZoneState, Rank, RoundStateSnapshot } from "@/server/game/types";
 import type {
   CreateRoomInput,
   DiscardCardInput,
   DrawCardInput,
   JoinRoomInput,
   PlayMeldInput,
+  UndoLastMeldInput,
 } from "./schemas";
 
 const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const ROOM_CODE_LENGTH = 6;
+const DISCARD_PREVIEW_LIMIT = 12;
 
 export async function createRoom(input: CreateRoomInput) {
   const roomCode = await generateUniqueRoomCode();
@@ -763,6 +765,7 @@ export async function discardCardByRoomCode(code: string, input: DiscardCardInpu
     for (const zone of Object.values(roundState.playerZones)) {
       zone.openingPointsThisTurn = 0;
       zone.hasPickedUpDiscardThisTurn = false;
+      zone.meldHistoryThisTurn = [];
       zone.pendingDiscardPickup = null;
     }
 
@@ -1003,19 +1006,52 @@ export async function playMeldByRoomCode(code: string, input: PlayMeldInput) {
 
     const naturalCards = selectedCards.filter((card) => !card.isWild);
     const wildCards = selectedCards.filter((card) => card.isWild);
-
-    if (naturalCards.length === 0) {
-      throw new RoomServiceError(409, "A meld must include at least one natural card.");
-    }
+    const requestedTargetRank = input.targetRank?.trim().toUpperCase();
 
     if (wildCards.length > GAME_CONFIG.maxWildsPerMeld) {
       throw new RoomServiceError(409, "A meld cannot contain more than 2 wild cards.");
     }
 
-    const targetRank = naturalCards[0]!.rank;
+    let targetRank: Rank;
 
-    if (!naturalCards.every((card) => card.rank === targetRank)) {
+    if (naturalCards.length === 0) {
+      if (!requestedTargetRank) {
+        throw new RoomServiceError(
+          409,
+          "Wild-card-only additions must specify which existing meld they are extending.",
+        );
+      }
+
+      targetRank = requestedTargetRank as Rank;
+    } else {
+      targetRank = naturalCards[0]!.rank;
+
+      if (requestedTargetRank && requestedTargetRank !== targetRank) {
+        throw new RoomServiceError(
+          409,
+          "Selected natural cards do not match the target meld rank.",
+        );
+      }
+    }
+
+    if (naturalCards.length > 0 && !naturalCards.every((card) => card.rank === targetRank)) {
       throw new RoomServiceError(409, "All natural cards in a meld must match the same rank.");
+    }
+
+    let meld = playerZone.melds.find((candidate) => candidate.rank === targetRank);
+
+    if (naturalCards.length === 0 && !meld) {
+      throw new RoomServiceError(
+        409,
+        "Wild cards can only be added to an existing meld.",
+      );
+    }
+
+    if (!meld && selectedCards.length < 3) {
+      throw new RoomServiceError(
+        409,
+        "A new meld must start with at least 3 cards. Single cards can only be added to an existing meld of your own.",
+      );
     }
 
     if (playerZone.pendingDiscardPickup) {
@@ -1053,11 +1089,13 @@ export async function playMeldByRoomCode(code: string, input: PlayMeldInput) {
     }
 
     const selectedPoints = selectedCards.reduce((sum, card) => sum + card.pointValue, 0);
+    const openingPointsBefore = playerZone.openingPointsThisTurn;
+    const redBooksBefore = [...playerZone.redBooks];
+    const pendingDiscardPickupBefore = playerZone.pendingDiscardPickup;
+    const hasPickedUpDiscardThisTurnBefore = playerZone.hasPickedUpDiscardThisTurn;
     const openingPointsAfterMeld = actingPlayerState.hasOpened
       ? playerZone.openingPointsThisTurn
       : playerZone.openingPointsThisTurn + selectedPoints;
-
-    let meld = playerZone.melds.find((candidate) => candidate.rank === targetRank);
 
     if (meld && meld.wildCount + wildCards.length > GAME_CONFIG.maxWildsPerMeld) {
       throw new RoomServiceError(409, "This meld would exceed the 2 wild-card limit.");
@@ -1074,22 +1112,25 @@ export async function playMeldByRoomCode(code: string, input: PlayMeldInput) {
     }
 
     if (!meld) {
-      meld = {
+      const newMeld: MeldState = {
         rank: targetRank,
         cardIds: [],
         wildCount: 0,
         naturalCount: 0,
         isRedBook: false,
       };
-      playerZone.melds.push(meld);
+      playerZone.melds.push(newMeld);
+      meld = newMeld;
     }
 
-    meld.cardIds.push(...selectedCards.map((card) => card.id));
-    meld.wildCount += wildCards.length;
-    meld.naturalCount += naturalCards.length;
-    meld.isRedBook = meld.naturalCount >= 7 && meld.wildCount === 0;
+    const resolvedMeld = meld;
 
-    if (meld.isRedBook && !playerZone.redBooks.includes(targetRank)) {
+    resolvedMeld.cardIds.push(...selectedCards.map((card) => card.id));
+    resolvedMeld.wildCount += wildCards.length;
+    resolvedMeld.naturalCount += naturalCards.length;
+    resolvedMeld.isRedBook = resolvedMeld.naturalCount >= 7 && resolvedMeld.wildCount === 0;
+
+    if (resolvedMeld.isRedBook && !playerZone.redBooks.includes(targetRank)) {
       playerZone.redBooks.push(targetRank);
     }
 
@@ -1097,6 +1138,21 @@ export async function playMeldByRoomCode(code: string, input: PlayMeldInput) {
     playerZone.hasOpened = actingPlayerState.hasOpened
       ? true
       : openingPointsAfterMeld >= currentRound.openingThreshold;
+    playerZone.meldHistoryThisTurn.push({
+      cardIds: selectedCards.map((card) => card.id),
+      rank: targetRank,
+      naturalCount: naturalCards.length,
+      wildCount: wildCards.length,
+      selectedPoints,
+      sourceStackKey,
+      hasOpenedBefore: actingPlayerState.hasOpened,
+      openingPointsBefore,
+      pendingDiscardPickupBefore,
+      hasPickedUpDiscardThisTurnBefore,
+      redBooksBefore,
+      activeStackBefore: actingPlayerState.activeStack as "HAND" | "FOOT" | "FINISHED",
+      hasRedBookBefore: actingPlayerState.hasRedBook,
+    });
     playerZone.pendingDiscardPickup = null;
     roundState.turnPhase = "MELDING";
 
@@ -1171,6 +1227,7 @@ export async function playMeldByRoomCode(code: string, input: PlayMeldInput) {
       for (const zone of Object.values(roundState.playerZones)) {
         zone.openingPointsThisTurn = 0;
         zone.hasPickedUpDiscardThisTurn = false;
+        zone.meldHistoryThisTurn = [];
         zone.pendingDiscardPickup = null;
       }
 
@@ -1362,6 +1419,191 @@ export async function playMeldByRoomCode(code: string, input: PlayMeldInput) {
   });
 }
 
+export async function undoLastMeldByRoomCode(code: string, input: UndoLastMeldInput) {
+  return prisma.$transaction(async (tx) => {
+    const room = await tx.room.findUnique({
+      where: { code: code.toUpperCase() },
+      include: {
+        seats: {
+          include: {
+            player: true,
+          },
+          orderBy: {
+            seatIndex: "asc",
+          },
+        },
+        match: {
+          include: {
+            scores: true,
+            rounds: {
+              include: {
+                playerStates: {
+                  orderBy: {
+                    seatIndex: "asc",
+                  },
+                },
+                roundState: true,
+              },
+              orderBy: {
+                roundNumber: "asc",
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!room || !room.match) {
+      throw new RoomServiceError(404, "Room not found.");
+    }
+
+    if (room.status !== RoomStatus.IN_PROGRESS) {
+      throw new RoomServiceError(409, "Room is not currently in progress.");
+    }
+
+    const seat = room.seats.find((candidate) => candidate.playerId === input.playerId);
+
+    if (!seat) {
+      throw new RoomServiceError(404, "Player is not seated in this room.");
+    }
+
+    const currentRound = room.match.rounds.at(-1);
+
+    if (!currentRound || !currentRound.roundState) {
+      throw new RoomServiceError(409, "No active round state was found.");
+    }
+
+    if (seat.seatIndex !== currentRound.roundState.currentTurnSeat) {
+      throw new RoomServiceError(409, "It is not this player's turn.");
+    }
+
+    if (currentRound.roundState.turnPhase === TurnPhase.WAITING_FOR_DRAW) {
+      throw new RoomServiceError(409, "There is no meld to undo before drawing.");
+    }
+
+    const roundState = parseRoundStateSnapshot(currentRound.roundState);
+    const actingPlayerState = currentRound.playerStates.find(
+      (playerState) => playerState.seatIndex === seat.seatIndex,
+    );
+
+    if (!actingPlayerState) {
+      throw new RoomServiceError(500, "Active player state is missing.");
+    }
+
+    const playerZone = roundState.playerZones[String(seat.seatIndex)];
+
+    if (!playerZone) {
+      throw new RoomServiceError(500, "Player zone is missing from round state.");
+    }
+
+    const historyEntry = playerZone.meldHistoryThisTurn.pop();
+
+    if (!historyEntry) {
+      throw new RoomServiceError(409, "There is no meld from this turn to undo.");
+    }
+
+    const meldIndex = playerZone.melds.findIndex((candidate) => candidate.rank === historyEntry.rank);
+
+    if (meldIndex === -1) {
+      throw new RoomServiceError(500, "Unable to find the meld to undo.");
+    }
+
+    const meld = playerZone.melds[meldIndex]!;
+    const cardsToRestore = historyEntry.cardIds.map((cardId) => hydrateCardFromId(cardId));
+
+    meld.cardIds = meld.cardIds.filter((cardId) => !historyEntry.cardIds.includes(cardId));
+    meld.naturalCount -= historyEntry.naturalCount;
+    meld.wildCount -= historyEntry.wildCount;
+    meld.isRedBook = meld.naturalCount >= 7 && meld.wildCount === 0;
+
+    if (meld.cardIds.length === 0) {
+      playerZone.melds.splice(meldIndex, 1);
+    }
+
+    playerZone.redBooks = [...historyEntry.redBooksBefore];
+    playerZone.hasOpened = historyEntry.hasOpenedBefore;
+    playerZone.openingPointsThisTurn = historyEntry.openingPointsBefore;
+    playerZone.pendingDiscardPickup = historyEntry.pendingDiscardPickupBefore;
+    playerZone.hasPickedUpDiscardThisTurn = historyEntry.hasPickedUpDiscardThisTurnBefore;
+
+    const restoreStack = playerZone[historyEntry.sourceStackKey];
+    restoreStack.push(...cardsToRestore);
+    roundState.turnPhase = "MELDING";
+
+    await tx.roundState.update({
+      where: {
+        roundId: currentRound.id,
+      },
+      data: {
+        playerZones: roundState.playerZones as unknown as Prisma.InputJsonValue,
+        turnPhase: TurnPhase.MELDING,
+        lastActionAt: new Date(),
+      },
+    });
+
+    await tx.roundPlayerState.update({
+      where: {
+        id: actingPlayerState.id,
+      },
+      data: {
+        handCount: historyEntry.sourceStackKey === "handCards" ? { increment: historyEntry.cardIds.length } : undefined,
+        footCount: historyEntry.sourceStackKey === "footCards" ? { increment: historyEntry.cardIds.length } : undefined,
+        activeStack: historyEntry.activeStackBefore as ActiveStack,
+        hasOpened: historyEntry.hasOpenedBefore,
+        hasRedBook: historyEntry.hasRedBookBefore,
+        roundScoreDelta: { decrement: historyEntry.selectedPoints },
+      },
+    });
+
+    const updatedRoom = await tx.room.findUnique({
+      where: { id: room.id },
+      include: {
+        seats: {
+          include: {
+            player: true,
+          },
+          orderBy: {
+            seatIndex: "asc",
+          },
+        },
+        match: {
+          include: {
+            scores: true,
+            rounds: {
+              include: {
+                playerStates: {
+                  orderBy: {
+                    seatIndex: "asc",
+                  },
+                },
+                roundState: true,
+              },
+              orderBy: {
+                roundNumber: "asc",
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!updatedRoom) {
+      throw new RoomServiceError(500, "Unable to reload room after undoing the meld.");
+    }
+
+    return {
+      room: formatRoomResponse(updatedRoom),
+      meld: {
+        rank: historyEntry.rank,
+        cardIds: historyEntry.cardIds,
+        wildCount: historyEntry.wildCount,
+        naturalCount: historyEntry.naturalCount,
+      },
+      status: "meld_undone" as const,
+    };
+  });
+}
+
 export async function seedDiscardPickupScenarioByRoomCode(code: string) {
   return prisma.$transaction(async (tx) => {
     const room = await tx.room.findUnique({
@@ -1489,6 +1731,7 @@ export async function seedDiscardPickupScenarioByRoomCode(code: string) {
 
     for (const zone of Object.values(roundState.playerZones)) {
       zone.hasPickedUpDiscardThisTurn = false;
+      zone.meldHistoryThisTurn = [];
       zone.pendingDiscardPickup = null;
     }
 
@@ -1694,11 +1937,56 @@ function summarizeRoundState(roundState: {
     turnPhase: roundState.turnPhase,
     drawPileCount: drawPile.length,
     discardPileCount: discardPile.length,
-    discardPreview: discardPile.slice(-GAME_CONFIG.discardPickupCount),
+    discardPreview: discardPile.slice(-DISCARD_PREVIEW_LIMIT),
     topDiscard:
       discardPile.length > 0 ? discardPile[discardPile.length - 1] : null,
-    playerZones,
+    playerZones: summarizePlayerZones(playerZones),
   };
+}
+
+function summarizePlayerZones(playerZones: Prisma.JsonValue | Record<string, unknown>) {
+  if (!playerZones || typeof playerZones !== "object") {
+    return {};
+  }
+
+  const zones = playerZones as Record<string, PlayerZoneState>;
+
+  return Object.fromEntries(
+    Object.entries(zones).map(([seatIndex, zone]) => [
+      seatIndex,
+      {
+        ...zone,
+        melds: (zone.melds ?? []).map((meld) => ({
+          ...meld,
+          cards: buildMeldPreviewCards(meld),
+        })),
+      },
+    ]),
+  );
+}
+
+function buildMeldPreviewCards(meld: MeldState) {
+  const cards = meld.cardIds.map((cardId) => hydrateCardFromId(cardId));
+
+  return cards.sort((left, right) => {
+    if (left.isWild !== right.isWild) {
+      return left.isWild ? -1 : 1;
+    }
+
+    return compareCardsForPreview(left, right);
+  });
+}
+
+function compareCardsForPreview(left: GameCard, right: GameCard) {
+  if (left.rank === right.rank) {
+    if (left.suit === right.suit) {
+      return left.deckIndex - right.deckIndex;
+    }
+
+    return left.suit.localeCompare(right.suit);
+  }
+
+  return left.rank.localeCompare(right.rank);
 }
 
 function parseRoundStateSnapshot(roundState: {

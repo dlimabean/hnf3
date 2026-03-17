@@ -27,6 +27,11 @@ export const discardCardSchema = z.object({
 export const playMeldSchema = z.object({
   playerId: z.string().trim().min(1),
   cardIds: z.array(z.string().trim().min(1)).min(1),
+  targetRank: z.string().trim().min(1).max(16).optional(),
+});
+
+export const undoLastMeldSchema = z.object({
+  playerId: z.string().trim().min(1),
 });
 
 export type CreateRoomInput = z.infer<typeof createRoomSchema>;
@@ -34,3 +39,4 @@ export type JoinRoomInput = z.infer<typeof joinRoomSchema>;
 export type DrawCardInput = z.infer<typeof drawCardSchema>;
 export type DiscardCardInput = z.infer<typeof discardCardSchema>;
 export type PlayMeldInput = z.infer<typeof playMeldSchema>;
+export type UndoLastMeldInput = z.infer<typeof undoLastMeldSchema>;

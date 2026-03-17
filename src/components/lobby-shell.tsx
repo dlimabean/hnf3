@@ -16,6 +16,7 @@ type GameCardSnapshot = {
 type MeldSnapshot = {
   rank: string;
   cardIds: string[];
+  cards?: GameCardSnapshot[];
   isRedBook: boolean;
   wildCount: number;
   naturalCount: number;
@@ -29,6 +30,10 @@ type PlayerZoneSnapshot = {
   hasOpened: boolean;
   openingPointsThisTurn: number;
   hasPickedUpDiscardThisTurn: boolean;
+  meldHistoryThisTurn: Array<{
+    cardIds: string[];
+    rank: string;
+  }>;
   pendingDiscardPickup: null | {
     rank: string;
     topCardId: string;
@@ -84,6 +89,9 @@ type ApiRoomResponse = {
   };
   playerId?: string;
   status?: string;
+  draw?: {
+    card?: GameCardSnapshot;
+  };
 };
 
 type LoadingAction =
@@ -94,6 +102,7 @@ type LoadingAction =
   | "draw"
   | "pickup"
   | "meld"
+  | "undo"
   | "discard"
   | null;
 
@@ -101,6 +110,9 @@ type SeatSnapshot = ApiRoomResponse["room"]["seats"][number];
 type MatchSnapshot = NonNullable<ApiRoomResponse["room"]["match"]>;
 type RoundSnapshot = MatchSnapshot["rounds"][number];
 type PlayerStateSnapshot = RoundSnapshot["playerStates"][number];
+
+const SESSION_ROOM_CODE_KEY = "hnf3_room_code";
+const SESSION_PLAYER_ID_KEY = "hnf3_player_id";
 
 export function LobbyShell() {
   const [createDisplayName, setCreateDisplayName] = useState("");
@@ -111,8 +123,11 @@ export function LobbyShell() {
   const [loadingAction, setLoadingAction] = useState<LoadingAction>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedCardIds, setSelectedCardIds] = useState<string[]>([]);
+  const [targetMeldRank, setTargetMeldRank] = useState<string | null>(null);
   const [liveStatus, setLiveStatus] = useState<"offline" | "connecting" | "live">("offline");
+  const [lastDrawnCardId, setLastDrawnCardId] = useState<string | null>(null);
   const requestLockRef = useRef(false);
+  const previousActiveCardIdsRef = useRef<string[]>([]);
 
   const currentRound = roomResponse?.room.match?.rounds.at(-1) ?? null;
   const roomSeats = roomResponse?.room.seats ?? [];
@@ -147,25 +162,52 @@ export function LobbyShell() {
   const currentStackKey =
     localPlayerState?.activeStack === "FOOT" ? "footCards" : "handCards";
   const visibleCards = localPlayerZone ? localPlayerZone[currentStackKey] : [];
-  const selectedCards = visibleCards.filter((card) => selectedCardIds.includes(card.id));
+  const sortedVisibleCards = [...visibleCards].sort(compareCardsForHand);
+  const selectedCards = sortedVisibleCards.filter((card) => selectedCardIds.includes(card.id));
+  const selectedNaturalCards = selectedCards.filter((card) => !card.isWild);
+  const selectedWildCards = selectedCards.filter((card) => card.isWild);
   const selectedPoints = selectedCards.reduce((sum, card) => sum + card.pointValue, 0);
+  const wildOnlySelection = selectedCards.length > 0 && selectedNaturalCards.length === 0;
+  const availableMeldTargets = (localPlayerZone?.melds ?? []).filter(
+    (meld) => meld.wildCount < 2,
+  );
+  const inferredTargetMeldRank =
+    selectedNaturalCards.length > 0 ? selectedNaturalCards[0]?.rank ?? null : null;
+  const resolvedTargetMeldRank = inferredTargetMeldRank ?? targetMeldRank;
   const openingThreshold = currentRound?.openingThreshold ?? 0;
   const openingPointsSoFar = localPlayerZone?.openingPointsThisTurn ?? 0;
   const openingPointsAfterSelection =
     localPlayerState?.hasOpened ? openingPointsSoFar : openingPointsSoFar + selectedPoints;
   const canDraw = isMyTurn && currentRound?.roundState?.turnPhase === "WAITING_FOR_DRAW";
+  const topDiscard = currentRound?.roundState?.topDiscard ?? null;
+  const matchingNaturalsInHand =
+    topDiscard && localPlayerZone
+      ? localPlayerZone.handCards.filter((card) => !card.isWild && card.rank === topDiscard.rank)
+      : [];
+  const wildCardsInHand = localPlayerZone
+    ? localPlayerZone.handCards.filter((card) => card.isWild)
+    : [];
   const canPickupDiscard =
     canDraw &&
     (currentRound?.roundState?.discardPileCount ?? 0) >= 5 &&
-    localPlayerState?.activeStack === "HAND";
+    localPlayerState?.activeStack === "HAND" &&
+    !!topDiscard &&
+    !topDiscard.isWild &&
+    matchingNaturalsInHand.length >= 1 &&
+    matchingNaturalsInHand.length + wildCardsInHand.length >= 2;
   const canMeld =
     isMyTurn &&
     currentRound?.roundState?.turnPhase !== "WAITING_FOR_DRAW" &&
-    selectedCardIds.length > 0;
+    selectedCardIds.length > 0 &&
+    (!wildOnlySelection || !!resolvedTargetMeldRank);
   const canDiscard =
     isMyTurn &&
     currentRound?.roundState?.turnPhase !== "WAITING_FOR_DRAW" &&
     selectedCardIds.length === 1;
+  const canUndoMeld =
+    isMyTurn &&
+    currentRound?.roundState?.turnPhase !== "WAITING_FOR_DRAW" &&
+    (localPlayerZone?.meldHistoryThisTurn?.length ?? 0) > 0;
   const localPlayerIsFloating =
     !!localPlayerState &&
     !localPlayerState.hasRedBook &&
@@ -186,6 +228,8 @@ export function LobbyShell() {
     openingPointsSoFar,
     openingPointsAfterSelection,
     selectedCardIds,
+    wildOnlySelection,
+    resolvedTargetMeldRank,
     canPickupDiscard,
     localPlayerIsFloating,
   });
@@ -193,13 +237,21 @@ export function LobbyShell() {
     () =>
       (roomResponse?.room.match?.scores ?? []).map((score) => {
         const seat = roomSeats.find((candidate) => candidate.playerId === score.playerId);
+        const playerState = currentRound?.playerStates.find(
+          (candidate) => candidate.playerId === score.playerId,
+        );
         return {
           playerId: score.playerId,
           name: seat?.displayName ?? score.playerId,
+          status: localPlayerStatus(playerState ?? null),
           totalScore: score.totalScore,
         };
       }),
-    [roomResponse?.room.match?.scores, roomSeats],
+    [currentRound?.playerStates, roomResponse?.room.match?.scores, roomSeats],
+  );
+  const leadingScore = scoreCards.reduce(
+    (highest, score) => (score.totalScore > highest ? score.totalScore : highest),
+    Number.NEGATIVE_INFINITY,
   );
 
   useEffect(() => {
@@ -211,6 +263,114 @@ export function LobbyShell() {
       setError(null);
     }
   }, [roomResponse]);
+
+  useEffect(() => {
+    const currentCardIds = visibleCards.map((card) => card.id);
+    const previousCardIds = previousActiveCardIdsRef.current;
+    const turnPhase = currentRound?.roundState?.turnPhase;
+
+    if (!isMyTurn || turnPhase === "WAITING_FOR_DRAW") {
+      setLastDrawnCardId(null);
+      previousActiveCardIdsRef.current = currentCardIds;
+      return;
+    }
+
+    const newCardIds = currentCardIds.filter((cardId) => !previousCardIds.includes(cardId));
+
+    if (newCardIds.length === 1) {
+      setLastDrawnCardId(newCardIds[0] ?? null);
+    }
+
+    previousActiveCardIdsRef.current = currentCardIds;
+  }, [currentRound?.roundState?.turnPhase, isMyTurn, visibleCards]);
+
+  useEffect(() => {
+    if (selectedNaturalCards.length > 0) {
+      setTargetMeldRank(null);
+      return;
+    }
+
+    if (!targetMeldRank) {
+      return;
+    }
+
+    const stillAvailable = availableMeldTargets.some((meld) => meld.rank === targetMeldRank);
+
+    if (!stillAvailable) {
+      setTargetMeldRank(null);
+    }
+  }, [availableMeldTargets, selectedNaturalCards.length, targetMeldRank]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    const savedRoomCode = window.sessionStorage.getItem(SESSION_ROOM_CODE_KEY);
+    const savedPlayerId = window.sessionStorage.getItem(SESSION_PLAYER_ID_KEY);
+
+    if (!savedRoomCode || !savedPlayerId) {
+      return;
+    }
+
+    const normalizedSavedRoomCode = savedRoomCode.toUpperCase();
+    const savedSeatPlayerId = savedPlayerId;
+    let cancelled = false;
+
+    async function restoreSession() {
+      try {
+        const response = await fetch(`/api/rooms/${normalizedSavedRoomCode}`, {
+          method: "GET",
+        });
+        const json = (await response.json()) as ApiRoomResponse | { error: string };
+
+        if (!response.ok || "error" in json) {
+          throw new Error("error" in json ? json.error : "Unable to restore room.");
+        }
+
+        const hasSeat = json.room.seats.some((seat) => seat.playerId === savedSeatPlayerId);
+
+        if (!hasSeat) {
+          window.sessionStorage.removeItem(SESSION_ROOM_CODE_KEY);
+          window.sessionStorage.removeItem(SESSION_PLAYER_ID_KEY);
+          return;
+        }
+
+        if (cancelled) {
+          return;
+        }
+
+        setRoomResponse(json);
+        setLocalPlayerId(savedSeatPlayerId);
+        setJoinCode(json.room.code);
+        setError(null);
+      } catch {
+        window.sessionStorage.removeItem(SESSION_ROOM_CODE_KEY);
+        window.sessionStorage.removeItem(SESSION_PLAYER_ID_KEY);
+      }
+    }
+
+    void restoreSession();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") {
+      return;
+    }
+
+    if (roomResponse?.room.code && localPlayerId) {
+      window.sessionStorage.setItem(SESSION_ROOM_CODE_KEY, roomResponse.room.code);
+      window.sessionStorage.setItem(SESSION_PLAYER_ID_KEY, localPlayerId);
+      return;
+    }
+
+    window.sessionStorage.removeItem(SESSION_ROOM_CODE_KEY);
+    window.sessionStorage.removeItem(SESSION_PLAYER_ID_KEY);
+  }, [localPlayerId, roomResponse?.room.code]);
 
   useEffect(() => {
     const socket = getSocketClient();
@@ -283,6 +443,38 @@ export function LobbyShell() {
     };
   }, [roomResponse?.room.code]);
 
+  useEffect(() => {
+    const roomCode = roomResponse?.room.code;
+
+    if (!roomCode || typeof document === "undefined" || typeof window === "undefined") {
+      return undefined;
+    }
+
+    const normalizedRoomCode = roomCode.toUpperCase();
+
+    const handleForegroundSync = () => {
+      const socket = getSocketClient();
+      socket?.connect();
+      void refreshRoomByCode(normalizedRoomCode);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        handleForegroundSync();
+      }
+    };
+
+    window.addEventListener("focus", handleForegroundSync);
+    window.addEventListener("pageshow", handleForegroundSync);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.removeEventListener("focus", handleForegroundSync);
+      window.removeEventListener("pageshow", handleForegroundSync);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [roomResponse?.room.code]);
+
   async function handleCreate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -312,6 +504,12 @@ export function LobbyShell() {
       return;
     }
 
+    await refreshRoomByCode(roomResponse.room.code);
+  }
+
+  async function refreshRoomByCode(roomCode: string) {
+    const normalizedRoomCode = roomCode.toUpperCase();
+
     if (requestLockRef.current) {
       return;
     }
@@ -321,7 +519,7 @@ export function LobbyShell() {
     setError(null);
 
     try {
-      const response = await fetch(`/api/rooms/${roomResponse.room.code}`, {
+      const response = await fetch(`/api/rooms/${normalizedRoomCode}`, {
         method: "GET",
       });
       const json = (await response.json()) as ApiRoomResponse | { error: string };
@@ -332,12 +530,30 @@ export function LobbyShell() {
 
       setRoomResponse(json);
       setSelectedCardIds([]);
+      setTargetMeldRank(null);
     } catch (caughtError) {
       setError(caughtError instanceof Error ? caughtError.message : "Unexpected error.");
     } finally {
       setLoadingAction(null);
       requestLockRef.current = false;
     }
+  }
+
+  function handleLeaveTable() {
+    if (typeof window !== "undefined") {
+      window.sessionStorage.removeItem(SESSION_ROOM_CODE_KEY);
+      window.sessionStorage.removeItem(SESSION_PLAYER_ID_KEY);
+    }
+
+    setRoomResponse(null);
+    setLocalPlayerId(null);
+    setJoinCode("");
+    setSelectedCardIds([]);
+    setTargetMeldRank(null);
+    setLastDrawnCardId(null);
+    setError(null);
+    requestLockRef.current = false;
+    setLoadingAction(null);
   }
 
   async function submitJson(
@@ -372,6 +588,7 @@ export function LobbyShell() {
       setJoinCode(json.room.code);
       setLocalPlayerId(json.playerId ?? null);
       setSelectedCardIds([]);
+      setTargetMeldRank(null);
     } catch (caughtError) {
       const message = caughtError instanceof Error ? caughtError.message : "Unexpected error.";
 
@@ -423,7 +640,9 @@ export function LobbyShell() {
       }
 
       setRoomResponse(json);
+      setLastDrawnCardId(action === "draw" ? json.draw?.card?.id ?? null : null);
       setSelectedCardIds([]);
+      setTargetMeldRank(null);
     } catch (caughtError) {
       setError(caughtError instanceof Error ? caughtError.message : "Unexpected error.");
     } finally {
@@ -463,7 +682,11 @@ export function LobbyShell() {
 
     await submitAction(
       `/api/rooms/${roomResponse.room.code}/meld`,
-      { playerId: perspectiveSeat.playerId, cardIds: selectedCardIds },
+      {
+        playerId: perspectiveSeat.playerId,
+        cardIds: selectedCardIds,
+        ...(resolvedTargetMeldRank ? { targetRank: resolvedTargetMeldRank } : {}),
+      },
       "meld",
     );
   }
@@ -477,6 +700,18 @@ export function LobbyShell() {
       `/api/rooms/${roomResponse.room.code}/discard`,
       { playerId: perspectiveSeat.playerId, cardId: selectedCardIds[0] },
       "discard",
+    );
+  }
+
+  async function handleUndoMeld() {
+    if (!roomResponse?.room.code || !perspectiveSeat) {
+      return;
+    }
+
+    await submitAction(
+      `/api/rooms/${roomResponse.room.code}/meld/undo`,
+      { playerId: perspectiveSeat.playerId },
+      "undo",
     );
   }
 
@@ -521,8 +756,12 @@ export function LobbyShell() {
 
   return (
     <section className="mx-auto grid max-w-7xl gap-6 xl:grid-cols-[320px_1fr]">
-      <aside className="rounded-[2rem] border border-white/10 bg-black/25 p-6 shadow-card backdrop-blur">
-        <div className="rounded-[1.5rem] border border-brass/25 bg-felt/30 p-5">
+      <aside
+        className={`wood-panel rounded-[2rem] p-6 backdrop-blur ${
+          roomResponse ? "order-2 xl:order-1" : "order-1"
+        }`}
+      >
+        <div className="table-panel rounded-[1.5rem] bg-[linear-gradient(180deg,rgba(26,62,46,0.55),rgba(9,21,16,0.3))] p-5">
           <p className="text-xs uppercase tracking-[0.3em] text-brass">Hand and Foot</p>
           <h1 className="mt-3 text-4xl font-semibold text-cream">Digital Table</h1>
           <p className="mt-3 text-sm leading-6 text-cream/75">
@@ -599,6 +838,23 @@ export function LobbyShell() {
           />
         </div>
 
+        <div className="mt-5 rounded-[1.4rem] border border-white/10 bg-white/[0.035] p-4">
+          <div className="flex items-center justify-between">
+            <div className="text-[11px] uppercase tracking-[0.2em] text-brass/85">Tools</div>
+            <button
+              type="button"
+              onClick={handleSeedPickupScenario}
+              disabled={!roomResponse?.room.code || loadingAction !== null}
+              className="text-xs uppercase tracking-[0.2em] text-cream/60 transition hover:text-cream disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {loadingAction === "seed" ? "Seeding..." : "Seed Pickup Test"}
+            </button>
+          </div>
+          <p className="mt-3 text-sm leading-6 text-cream/64">
+            Developer helpers live here so the gameplay area can stay focused on play.
+          </p>
+        </div>
+
         {error ? (
           <p className="mt-5 rounded-xl border border-red-400/20 bg-red-500/10 px-4 py-3 text-sm text-red-100">
             {error}
@@ -606,9 +862,9 @@ export function LobbyShell() {
         ) : null}
       </aside>
 
-      <div className="grid gap-6">
-        {!roomResponse || !currentRound || !perspectiveSeat || !localPlayerState || !localPlayerZone ? (
-          <section className="rounded-[2rem] border border-dashed border-white/15 bg-black/20 px-8 py-14 text-center shadow-card">
+      <div className={`grid gap-6 ${roomResponse ? "order-1 xl:order-2" : "order-2 xl:order-2"}`}>
+        {!roomResponse ? (
+          <section className="table-panel rounded-[2rem] border-dashed px-8 py-14 text-center">
             <p className="text-sm uppercase tracking-[0.3em] text-brass">Table Ready</p>
             <h2 className="mt-4 text-3xl font-semibold text-cream">Open a room to deal the cards.</h2>
             <p className="mx-auto mt-4 max-w-2xl text-base leading-7 text-cream/70">
@@ -616,66 +872,114 @@ export function LobbyShell() {
               hand, your foot, the shared melds, the piles, and the turn controls.
             </p>
           </section>
+        ) : !currentRound ? (
+          <section className="table-panel rounded-[2rem] border-dashed px-8 py-14 text-center">
+            <p className="text-sm uppercase tracking-[0.3em] text-brass">Waiting For Player 2</p>
+            <h2 className="mt-4 text-3xl font-semibold text-cream">Room {roomResponse.room.code} is open.</h2>
+            <p className="mx-auto mt-4 max-w-2xl text-base leading-7 text-cream/70">
+              The table will populate as soon as a second player joins and the first round is dealt.
+            </p>
+            <p className="mt-5 text-sm text-cream/60">
+              Current seats: {roomResponse.room.seats.length} of 2
+            </p>
+          </section>
+        ) : !perspectiveSeat || !localPlayerState || !localPlayerZone ? (
+          <section className="table-panel rounded-[2rem] border-dashed px-8 py-14 text-center">
+            <p className="text-sm uppercase tracking-[0.3em] text-brass">Loading Seat</p>
+            <h2 className="mt-4 text-3xl font-semibold text-cream">The room exists, but this view has not attached to a player seat yet.</h2>
+            <p className="mx-auto mt-4 max-w-2xl text-base leading-7 text-cream/70">
+              Try refreshing the table. If this is a second-player tab, make sure you joined with your own player name.
+            </p>
+          </section>
         ) : (
           <>
-            <section className="rounded-[2rem] border border-white/10 bg-black/25 p-5 shadow-card backdrop-blur">
+            <section className="table-panel rounded-[2rem] p-5 backdrop-blur">
               <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                 <div>
-                  <p className="text-xs uppercase tracking-[0.3em] text-brass">Room {roomResponse.room.code}</p>
-                  <h2 className="mt-2 text-3xl font-semibold text-cream">
-                    {isMyTurn ? "Your turn" : `${activeSeat?.displayName ?? "Opponent"} is up`}
+                  <div className="flex flex-wrap items-center gap-3">
+                    <p className="text-[11px] uppercase tracking-[0.3em] text-brass/85">Room {roomResponse.room.code}</p>
+                    <button
+                      className="rounded-full border border-white/12 bg-white/[0.04] px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.18em] text-cream/72 transition hover:border-brass/35 hover:text-cream"
+                      onClick={handleLeaveTable}
+                      type="button"
+                    >
+                      Leave Table
+                    </button>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                    <span
+                      className={`rounded-full px-4 py-2 text-sm font-semibold uppercase tracking-[0.22em] ${
+                        isMyTurn
+                          ? "bg-brass text-ink shadow-[0_0_22px_rgba(200,169,107,0.3)]"
+                          : "bg-white/8 text-cream/72"
+                      }`}
+                    >
+                      {isMyTurn ? "Your Turn" : `${activeSeat?.displayName ?? "Opponent"} Playing`}
+                    </span>
+                    <span className="text-xs uppercase tracking-[0.22em] text-cream/45">
+                      {toTitleWords(currentRound.roundState?.turnPhase ?? "unknown")}
+                    </span>
+                  </div>
+                  <h2 className="mt-4 text-4xl font-semibold text-cream md:text-5xl">
+                    {isMyTurn ? "Play your turn." : "Table is live."}
                   </h2>
-                  <p className="mt-2 text-sm leading-6 text-cream/75">{actionNotice}</p>
+                  <p className="mt-3 max-w-3xl text-sm leading-6 text-cream/72">{actionNotice}</p>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <TableStat label="Round" value={String(currentRound.roundNumber)} />
                   <TableStat label="Threshold" value={String(currentRound.openingThreshold)} />
-                  <TableStat label="Phase" value={toTitleWords(currentRound.roundState?.turnPhase ?? "unknown")} />
                   <TableStat label="Score This Round" value={String(localPlayerState.roundScoreDelta)} />
+                  <TableStat label="Live Sync" value={toTitleWords(liveStatus)} />
+                </div>
+              </div>
+
+              <div className="mt-5 rounded-[1.45rem] border border-white/10 bg-[linear-gradient(180deg,rgba(255,255,255,0.04),rgba(255,255,255,0.015))] px-4 py-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-[11px] uppercase tracking-[0.24em] text-brass/84">Scoreboard</div>
+                  <div className="text-xs uppercase tracking-[0.18em] text-cream/42">Match Total</div>
+                </div>
+                <div className="mt-4 grid gap-3 md:grid-cols-2">
+                  {scoreCards.map((score) => {
+                    const isLeader = score.totalScore === leadingScore && scoreCards.length > 0;
+
+                    return (
+                      <div
+                        key={score.playerId}
+                        className={`rounded-[1.15rem] border px-4 py-3 transition ${
+                          isLeader
+                            ? "border-brass/45 bg-[linear-gradient(180deg,rgba(200,169,107,0.14),rgba(255,255,255,0.03))] shadow-[0_0_18px_rgba(200,169,107,0.1)]"
+                            : "border-white/8 bg-white/[0.03]"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <div className="text-[10px] uppercase tracking-[0.22em] text-brass/78">
+                              {score.name}
+                            </div>
+                            <div className="mt-1 text-xs uppercase tracking-[0.18em] text-cream/48">
+                              {score.status}
+                            </div>
+                            <div className="mt-2 text-2xl font-semibold leading-none text-cream">
+                              {score.totalScore}
+                            </div>
+                          </div>
+                          {isLeader ? (
+                            <div className="rounded-full bg-brass/18 px-3 py-1 text-[9px] font-semibold uppercase tracking-[0.2em] text-brass">
+                              Leading
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </section>
 
-            <section className="grid gap-6 2xl:grid-cols-[1fr_320px]">
-              <div className="grid gap-6">
-                <OpponentPanel
-                  seat={opponentSeat}
-                  playerState={opponentPlayerState}
-                  playerZone={opponentPlayerZone}
-                  isActive={activeSeatIndex === opponentSeat?.seatIndex}
-                />
-
-                <section className="rounded-[2.25rem] border border-white/10 bg-[radial-gradient(circle_at_top,rgba(255,255,255,0.06),transparent_22%),linear-gradient(180deg,rgba(15,81,50,0.98),rgba(11,42,29,0.98))] p-5 shadow-card">
-                  <div className="grid gap-5 xl:grid-cols-[1.15fr_0.85fr]">
-                    <div className="grid gap-5">
-                      <div className="grid gap-4 sm:grid-cols-3">
-                        <PileCard
-                          label="Draw Pile"
-                          value={`${currentRound.roundState?.drawPileCount ?? 0} cards`}
-                          accent="brass"
-                        />
-                        <PileCard
-                          label="Discard Pile"
-                          value={`${currentRound.roundState?.discardPileCount ?? 0} cards`}
-                          accent="cream"
-                        >
-                          <DiscardPreview cards={currentRound.roundState?.discardPreview ?? []} />
-                        </PileCard>
-                        <PileCard
-                          label="Your Foot"
-                          value={`${localPlayerState.footCount} cards`}
-                          accent={localPlayerState.activeStack === "FOOT" ? "brass" : "muted"}
-                          detail={
-                            localPlayerState.activeStack === "FOOT"
-                              ? "Foot is active"
-                              : localPlayerState.footCount > 0
-                                ? "Face-down reserve"
-                                : "Empty"
-                          }
-                        />
-                      </div>
-
+            <section className="grid gap-6">
+                <section className="felt-table rounded-[2.25rem] border border-white/10 p-5">
+                  <div className="grid gap-5">
                       <div className="grid gap-4 lg:grid-cols-2">
                         <MeldArea
                           title={perspectiveSeat.displayName}
@@ -692,192 +996,139 @@ export function LobbyShell() {
                           highlight={activeSeatIndex === opponentSeat?.seatIndex}
                         />
                       </div>
-                    </div>
 
-                    <aside className="grid gap-4">
-                      <section className="rounded-[1.5rem] border border-white/10 bg-black/25 p-4">
-                        <div className="flex items-center justify-between gap-3">
-                          <div>
-                            <div className="text-xs uppercase tracking-[0.2em] text-brass">Controls</div>
-                            <div className="mt-1 text-sm text-cream/70">
-                              {isMyTurn ? "Playable actions enabled" : "Waiting for your turn"}
-                            </div>
-                          </div>
-                          <StatusPill active={isMyTurn}>{isMyTurn ? "Live" : "Standby"}</StatusPill>
-                        </div>
-
-                        <div className="mt-4 grid gap-3">
-                          <ActionButton disabled={!canDraw || loadingAction !== null} tone="primary" onClick={handleDraw} type="button">
-                            {loadingAction === "draw" ? "Drawing..." : "Draw From Deck"}
-                          </ActionButton>
-                          <ActionButton disabled={!canPickupDiscard || loadingAction !== null} tone="secondary" onClick={handlePickupDiscard} type="button">
-                            {loadingAction === "pickup" ? "Picking Up..." : "Pick Up Discard"}
-                          </ActionButton>
-                          <ActionButton disabled={!canMeld || loadingAction !== null} tone="secondary" onClick={handleMeld} type="button">
-                            {loadingAction === "meld" ? "Playing..." : "Play Selected Meld"}
-                          </ActionButton>
-                          <ActionButton disabled={!canDiscard || loadingAction !== null} tone="ghost" onClick={handleDiscard} type="button">
-                            {loadingAction === "discard" ? "Discarding..." : "Discard Selected Card"}
-                          </ActionButton>
-                        </div>
-                      </section>
-
-                      <section className="rounded-[1.5rem] border border-white/10 bg-black/25 p-4">
-                        <div className="text-xs uppercase tracking-[0.2em] text-brass">Turn Readout</div>
-                        <div className="mt-3 grid gap-3 sm:grid-cols-3 xl:grid-cols-1">
-                          <SidebarMetric
-                            label="Selected"
-                            value={
-                              selectedCardIds.length > 0
-                                ? `${selectedCardIds.length} cards / ${selectedPoints} pts`
-                                : "No cards"
-                            }
-                          />
-                          <SidebarMetric label="Open This Turn" value={`${openingPointsSoFar} / ${openingThreshold}`} />
-                          <SidebarMetric label="Discard Rule" value={discardPickupStatus} compact />
-                        </div>
-                        <p className="mt-4 rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-cream/75">
-                          {actionNotice}
-                        </p>
-                      </section>
-
-                      <section className="rounded-[1.5rem] border border-white/10 bg-black/25 p-4">
-                        <div className="flex items-center justify-between">
-                          <div className="text-xs uppercase tracking-[0.2em] text-brass">Scores</div>
-                          <button
-                            type="button"
-                            onClick={handleSeedPickupScenario}
-                            disabled={loadingAction !== null}
-                            className="text-xs uppercase tracking-[0.2em] text-cream/60 transition hover:text-cream disabled:cursor-not-allowed disabled:opacity-40"
-                          >
-                            {loadingAction === "seed" ? "Seeding..." : "Seed Pickup Test"}
-                          </button>
-                        </div>
-                        <div className="mt-3 grid gap-2">
-                          {scoreCards.map((score) => (
-                            <div
-                              key={score.playerId}
-                              className="flex items-center justify-between rounded-xl border border-white/10 bg-white/5 px-4 py-3 text-sm text-cream/80"
-                            >
-                              <span>{score.name}</span>
-                              <span className="font-semibold text-cream">{score.totalScore}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-                    </aside>
+                      <div className="grid gap-4 sm:grid-cols-[0.9fr_1.35fr]">
+                        <DrawPileStack
+                          count={currentRound.roundState?.drawPileCount ?? 0}
+                          disabled={!canDraw || loadingAction !== null}
+                          isDrawing={loadingAction === "draw"}
+                          onClick={handleDraw}
+                        />
+                        <DiscardPileStack
+                          count={currentRound.roundState?.discardPileCount ?? 0}
+                          cards={currentRound.roundState?.discardPreview ?? []}
+                          disabled={!canPickupDiscard || loadingAction !== null}
+                          isPickingUp={loadingAction === "pickup"}
+                          isPickupLegal={canPickupDiscard}
+                          onClick={handlePickupDiscard}
+                        />
+                      </div>
                   </div>
                 </section>
 
-                <section className="rounded-[2rem] border border-white/10 bg-black/25 p-5 shadow-card backdrop-blur">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-                    <div>
-                      <div className="text-xs uppercase tracking-[0.3em] text-brass">Your Cards</div>
-                      <h3 className="mt-2 text-2xl font-semibold text-cream">{perspectiveSeat.displayName}</h3>
-                      <p className="mt-1 text-sm text-cream/70">
-                        {localPlayerIsFloating
-                          ? "Floating. You have no cards in hand or foot and will draw on a later turn."
-                          : localPlayerState.activeStack === "FOOT"
-                            ? "Your foot is now active."
-                            : "Select cards to meld or a single card to discard."}
-                      </p>
+                <section className="table-panel rounded-[2rem] p-5 backdrop-blur shadow-[0_18px_42px_rgba(0,0,0,0.35)]">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <h3 className="text-3xl font-semibold text-cream">{perspectiveSeat.displayName}</h3>
+                      {isMyTurn ? <StatusPill active>Your Turn</StatusPill> : null}
+                      <div className="flex flex-wrap gap-2">
+                        <ActionButton compact disabled={!canMeld || loadingAction !== null} tone="secondary" onClick={handleMeld} type="button">
+                          {loadingAction === "meld" ? "Playing..." : "Play Selected Meld"}
+                        </ActionButton>
+                        <ActionButton compact disabled={!canUndoMeld || loadingAction !== null} tone="ghost" onClick={handleUndoMeld} type="button">
+                          {loadingAction === "undo" ? "Undoing..." : "Undo Last Meld"}
+                        </ActionButton>
+                        <ActionButton compact disabled={!canDiscard || loadingAction !== null} tone="ghost" onClick={handleDiscard} type="button">
+                          {loadingAction === "discard" ? "Discarding..." : "Discard Selected Card"}
+                        </ActionButton>
+                      </div>
+                      {localPlayerIsFloating ? (
+                        <div className="text-sm text-cream/62">Floating</div>
+                      ) : localPlayerState.activeStack === "FOOT" ? (
+                        <div className="text-sm text-cream/62">Foot active</div>
+                      ) : null}
                     </div>
-                    <div className="flex flex-wrap gap-2">
-                      <StatusPill active={isMyTurn}>{isMyTurn ? "Your Turn" : "Waiting"}</StatusPill>
-                      <StatusPill active={localPlayerState.hasOpened}>
-                        {localPlayerState.hasOpened ? "Opened" : "Not Opened"}
-                      </StatusPill>
-                      <StatusPill active={localPlayerState.hasRedBook}>
-                        {localPlayerState.hasRedBook ? "Red Book Ready" : "No Red Book"}
-                      </StatusPill>
-                    </div>
+
+                    {localPlayerState.footCount > 0 ? (
+                      <div className="rounded-[1.2rem] border border-white/10 bg-white/5 px-3 py-2">
+                        <div className="flex items-center gap-3">
+                          <FaceDownCard compact label="Foot" count={localPlayerState.footCount} />
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
 
-                  {localPlayerState.activeStack !== "FOOT" && localPlayerState.footCount > 0 ? (
-                    <div className="mt-5 flex items-center gap-4 rounded-[1.5rem] border border-white/10 bg-white/5 px-5 py-4">
-                      <FaceDownCard label="Foot" count={localPlayerState.footCount} />
-                      <p className="text-sm text-cream/70">
-                        Your foot stays face-down until your hand is empty.
-                      </p>
+                  {availableMeldTargets.length > 0 ? (
+                    <div className="mt-4 flex flex-col gap-2 rounded-[1.2rem] border border-white/10 bg-white/[0.04] px-4 py-3">
+                      <div className="text-[11px] uppercase tracking-[0.2em] text-brass/80">
+                        Add To Meld
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {availableMeldTargets.map((meld) => {
+                          const isSelectedTarget = resolvedTargetMeldRank === meld.rank;
+                          const isLockedByNaturals =
+                            inferredTargetMeldRank === meld.rank && selectedNaturalCards.length > 0;
+
+                          return (
+                            <button
+                              key={meld.rank}
+                              className={`rounded-full border px-3 py-1.5 text-xs font-semibold uppercase tracking-[0.18em] transition ${
+                                isSelectedTarget
+                                  ? "border-brass/70 bg-brass text-ink"
+                                  : "border-white/12 bg-black/10 text-cream/72 hover:border-brass/35 hover:text-cream"
+                              } ${isLockedByNaturals ? "cursor-default" : ""}`}
+                              disabled={isLockedByNaturals}
+                              onClick={() => setTargetMeldRank((current) => (current === meld.rank ? null : meld.rank))}
+                              type="button"
+                            >
+                              {meld.rank}
+                              {meld.wildCount > 0 ? ` (${meld.wildCount} wild)` : ""}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="text-xs text-cream/50">
+                        {wildOnlySelection
+                          ? resolvedTargetMeldRank
+                            ? `Wild cards will be added to the ${resolvedTargetMeldRank} meld.`
+                            : "Select a meld before adding only wild cards."
+                          : inferredTargetMeldRank
+                            ? `Selected naturals will play to the ${inferredTargetMeldRank} meld if it exists, or start that rank if it does not.`
+                            : "Choose a target meld only when you want to add wild cards without naturals."}
+                      </div>
                     </div>
                   ) : null}
 
-                  <div className="mt-5 flex flex-wrap gap-3">
-                    {visibleCards.length > 0 ? (
-                      visibleCards.map((card) => (
-                        <HandCard
-                          key={card.id}
-                          card={card}
-                          isSelected={selectedCardIds.includes(card.id)}
-                          onClick={() => toggleCard(card.id)}
-                        />
-                      ))
-                    ) : (
-                      <div className="w-full rounded-[1.5rem] border border-dashed border-white/15 px-5 py-8 text-center text-sm text-cream/60">
-                        {localPlayerIsFloating
-                          ? "Floating with no cards in hand. When your turn returns, draw and try to complete a red book."
-                          : "No visible cards in the active stack right now."}
+                  <div className="mt-5 rounded-[1.75rem] border border-brass/18 bg-[linear-gradient(180deg,rgba(255,255,255,0.035),rgba(255,255,255,0.01))] px-4 py-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
+                    <div className="mb-4 flex items-center justify-between gap-3">
+                      <div className="text-[11px] uppercase tracking-[0.24em] text-brass/85">Active Hand</div>
+                      <div className="text-xs text-cream/45">{sortedVisibleCards.length} cards visible</div>
+                    </div>
+                    <div className="overflow-x-auto overflow-y-visible pb-2">
+                    {sortedVisibleCards.length > 0 ? (
+                      <div className="flex min-w-max items-end px-1 py-2">
+                        {sortedVisibleCards.map((card, index) => {
+                          const isSelected = selectedCardIds.includes(card.id);
+
+                          return (
+                            <div
+                              key={card.id}
+                              className={index === 0 ? "" : "-ml-10 sm:-ml-12"}
+                              style={{ zIndex: index + 1 }}
+                            >
+                              <HandCard
+                                card={card}
+                                isNewlyDrawn={card.id === lastDrawnCardId}
+                                isSelected={isSelected}
+                                onClick={() => toggleCard(card.id)}
+                              />
+                            </div>
+                          );
+                        })}
                       </div>
-                    )}
+                      ) : (
+                        <div className="w-full rounded-[1.5rem] border border-dashed border-white/15 px-5 py-8 text-center text-sm text-cream/60">
+                          {localPlayerIsFloating
+                            ? "Floating with no cards in hand. When your turn returns, draw and try to complete a red book."
+                            : "No visible cards in the active stack right now."}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 </section>
-              </div>
             </section>
           </>
         )}
-      </div>
-    </section>
-  );
-}
-
-function OpponentPanel({
-  seat,
-  playerState,
-  playerZone,
-  isActive,
-}: {
-  seat: SeatSnapshot | null;
-  playerState: PlayerStateSnapshot | null;
-  playerZone: PlayerZoneSnapshot | null;
-  isActive: boolean;
-}) {
-  if (!seat || !playerState) {
-    return (
-      <section className="rounded-[2rem] border border-white/10 bg-black/20 p-5 shadow-card">
-        <div className="text-sm text-cream/70">Waiting for opponent...</div>
-      </section>
-    );
-  }
-
-  const isFloating = !playerState.hasRedBook && playerState.handCount === 0 && playerState.footCount === 0;
-
-  return (
-    <section className="rounded-[2rem] border border-white/10 bg-black/20 p-5 shadow-card">
-      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-        <div>
-          <div className="text-xs uppercase tracking-[0.3em] text-brass">Opponent</div>
-          <h3 className="mt-2 text-2xl font-semibold text-cream">{seat.displayName}</h3>
-          <p className="mt-2 text-sm text-cream/70">
-            {isFloating
-              ? "Floating and waiting to draw into a red book."
-              : playerState.activeStack === "FOOT"
-                ? "Playing from foot."
-                : "Still working from hand."}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap gap-2">
-          <StatusPill active={isActive}>{isActive ? "Active Turn" : "Waiting"}</StatusPill>
-          <StatusPill active={playerState.hasOpened}>{playerState.hasOpened ? "Opened" : "Closed"}</StatusPill>
-          <StatusPill active={playerState.hasRedBook}>{playerState.hasRedBook ? "Red Book" : "No Red Book"}</StatusPill>
-        </div>
-      </div>
-
-      <div className="mt-4 grid gap-3 sm:grid-cols-4">
-        <TableStat label="Hand" value={String(playerState.handCount)} />
-        <TableStat label="Foot" value={String(playerState.footCount)} />
-        <TableStat label="Round Score" value={String(playerState.roundScoreDelta)} />
-        <TableStat label="Melds" value={String(playerZone?.melds.length ?? 0)} />
       </div>
     </section>
   );
@@ -899,34 +1150,32 @@ function MeldArea({
   return (
     <section
       className={`rounded-[1.75rem] border p-4 ${
-        highlight ? "border-brass/50 bg-black/25" : "border-white/10 bg-black/20"
+        highlight
+          ? "border-brass/60 bg-[linear-gradient(180deg,rgba(200,169,107,0.12),rgba(0,0,0,0.16))] shadow-[0_0_26px_rgba(200,169,107,0.14)]"
+          : "border-white/10 bg-black/20"
       }`}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div>
-          <div className="text-xs uppercase tracking-[0.2em] text-brass">{title}</div>
-          <div className="mt-1 text-sm text-cream/70">{subtitle}</div>
-        </div>
-        <div className="text-xs text-cream/60">{redBooks.length} red books</div>
+      <div className="flex items-center gap-3 text-sm">
+        <div className="text-[11px] uppercase tracking-[0.2em] text-brass/88">{title}</div>
+        <div className="text-cream/62">Melds</div>
       </div>
 
-      <div className="mt-4 grid gap-3">
+      <div className="mt-4 flex flex-wrap gap-3">
         {melds.length > 0 ? (
           melds.map((meld) => (
             <div
               key={`${title}-${meld.rank}-${meld.cardIds.join("-")}`}
               className="rounded-[1.25rem] border border-white/10 bg-white/5 px-4 py-3"
             >
-              <div className="flex items-center justify-between gap-3">
-                <div className="text-lg font-semibold text-cream">
-                  {meld.rank}s {meld.isRedBook ? "Book" : "Meld"}
-                </div>
-                <div className="text-xs uppercase tracking-[0.2em] text-brass">
-                  {meld.cardIds.length} cards
-                </div>
+              <div className="flex items-center justify-end">
+                {meld.isRedBook ? (
+                  <div className="rounded-full bg-brass/20 px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-brass">
+                    Red Book
+                  </div>
+                ) : null}
               </div>
-              <div className="mt-2 text-sm text-cream/70">
-                Naturals {meld.naturalCount} | Wilds {meld.wildCount}
+              <div className={meld.isRedBook ? "mt-3" : ""}>
+                <MeldCardStack cards={meld.cards ?? []} rank={meld.rank} />
               </div>
             </div>
           ))
@@ -970,44 +1219,242 @@ function PileCard({
   );
 }
 
-function DiscardPreview({ cards }: { cards: GameCardSnapshot[] }) {
+function DrawPileStack({
+  count,
+  disabled,
+  isDrawing,
+  onClick,
+}: {
+  count: number;
+  disabled: boolean;
+  isDrawing: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <div className="rounded-[1.6rem] border border-brass/25 bg-[linear-gradient(180deg,rgba(19,24,20,0.5),rgba(7,10,8,0.36))] p-4 shadow-card">
+      <div className="text-[11px] uppercase tracking-[0.2em] text-brass/88">Draw Pile</div>
+      <div className="mt-4 flex flex-col items-center text-center">
+        <button
+          className={`card-back relative h-24 w-20 rounded-[1.2rem] border text-center transition ${
+            disabled
+              ? "cursor-not-allowed border-brass/25 opacity-60"
+              : "border-brass/40 hover:-translate-y-1 hover:shadow-[0_12px_26px_rgba(0,0,0,0.28)]"
+          }`}
+          disabled={disabled}
+          onClick={onClick}
+          type="button"
+        >
+          <div className="absolute inset-0 flex items-center justify-center text-center">
+            <div>
+              <div className="text-[10px] uppercase tracking-[0.22em] text-brass">
+                {isDrawing ? "Drawing" : "Deck"}
+              </div>
+              <div className="mt-2 text-xl font-semibold text-cream">{count}</div>
+            </div>
+          </div>
+        </button>
+        <div className="mt-4 text-[11px] uppercase tracking-[0.22em] text-brass/78">
+          {isDrawing ? "Drawing..." : "Tap Deck To Draw"}
+        </div>
+        <div className="mt-2 max-w-[12rem] text-xs leading-5 text-cream/58">
+          Start your turn here unless you legally pick up discard.
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function DiscardPileStack({
+  count,
+  cards,
+  disabled,
+  isPickingUp,
+  isPickupLegal,
+  onClick,
+}: {
+  count: number;
+  cards: GameCardSnapshot[];
+  disabled: boolean;
+  isPickingUp: boolean;
+  isPickupLegal: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <div
+      className={`rounded-[1.6rem] border p-4 shadow-card transition ${
+        isPickupLegal
+          ? "border-brass/55 bg-[linear-gradient(180deg,rgba(200,169,107,0.12),rgba(29,19,11,0.2))] shadow-[0_0_26px_rgba(200,169,107,0.16)]"
+          : "border-white/12 bg-[linear-gradient(180deg,rgba(19,24,20,0.5),rgba(7,10,8,0.36))]"
+      }`}
+    >
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-[11px] uppercase tracking-[0.2em] text-brass/88">Discard Pile</div>
+        {isPickupLegal ? (
+          <div className="rounded-full bg-brass/20 px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.2em] text-brass">
+            Pickup Legal
+          </div>
+        ) : null}
+      </div>
+      <div className="mt-2 text-sm text-cream/65">{count} cards</div>
+      <div className="mt-4 min-h-[130px]">
+        <DiscardPreview
+          cards={cards}
+          disabled={disabled}
+          isPickingUp={isPickingUp}
+          onClick={onClick}
+        />
+      </div>
+    </div>
+  );
+}
+
+function DiscardPreview({
+  cards,
+  disabled,
+  isPickingUp,
+  onClick,
+}: {
+  cards: GameCardSnapshot[];
+  disabled: boolean;
+  isPickingUp: boolean;
+  onClick: () => void;
+}) {
   if (cards.length === 0) {
     return <div className="text-sm text-cream/60">Empty</div>;
   }
 
   return (
-    <div className="flex flex-wrap gap-2">
+    <div className="flex min-h-[124px] items-end overflow-hidden py-1">
       {cards.map((card, index) => {
         const isTopCard = index === cards.length - 1;
 
         return (
-          <div
+          <button
             key={card.id}
-            className={`min-w-[72px] rounded-xl border px-2 py-2 text-left ${
-              isTopCard ? "border-brass/60 bg-brass/10" : "border-white/10 bg-black/20"
+            className={`playing-card-face w-[84px] rounded-[1rem] border px-2 py-2 text-left shadow-card transition ${
+              index === 0 ? "" : "-ml-8"
+            } ${
+              isTopCard
+                ? "z-20 border-brass/80 shadow-[0_12px_24px_rgba(0,0,0,0.26)]"
+                : "border-black/10"
+            } ${
+              isTopCard && !disabled ? "hover:-translate-y-2" : ""
+            } ${
+              isTopCard ? (disabled ? "cursor-not-allowed" : "cursor-pointer") : "cursor-default"
             }`}
+            disabled={!isTopCard || disabled}
+            onClick={isTopCard ? onClick : undefined}
+            type="button"
+            style={{
+              ...cardFaceStyle(card),
+              transform: `translateY(${isTopCard ? "-6px" : "0px"})`,
+            }}
           >
-            <div className={`text-base font-semibold ${cardColor(card)}`}>{card.rank}</div>
-            <div className="text-[10px] uppercase tracking-[0.18em] text-cream/70">
-              {toTitleCase(card.suit)}
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[1.05rem] font-semibold leading-none" style={{ color: suitColor(card.suit) }}>
+                  {card.rank}
+                </div>
+                <div className="mt-0.5 text-sm leading-none" style={{ color: suitColor(card.suit) }}>
+                  {suitGlyph(card.suit)}
+                </div>
+              </div>
+              {isTopCard ? (
+                <div className="rounded-full bg-brass/20 px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-ink">
+                  {isPickingUp ? "Picking" : "Top"}
+                </div>
+              ) : null}
             </div>
-            <div className="mt-1 text-[10px] text-cream/55">
-              {isTopCard ? "Top card" : `${cards.length - index - 1} below top`}
+            <div className="mt-4 text-center text-[2rem] leading-none" style={{ color: suitColor(card.suit) }}>
+              {suitGlyph(card.suit)}
             </div>
-          </div>
+          </button>
         );
       })}
     </div>
   );
 }
 
-function FaceDownCard({ label, count }: { label: string; count: number }) {
+function FaceDownCard({
+  label,
+  count,
+  compact = false,
+}: {
+  label: string;
+  count: number;
+  compact?: boolean;
+}) {
   return (
-    <div className="relative flex h-24 w-20 items-center justify-center rounded-[1.2rem] border border-brass/30 bg-[linear-gradient(145deg,rgba(200,169,107,0.2),rgba(255,255,255,0.04))] shadow-card">
-      <div className="absolute inset-2 rounded-[0.9rem] border border-white/10 bg-black/25" />
+    <div
+      className={`card-back relative flex items-center justify-center rounded-[1.2rem] border border-brass/30 ${
+        compact ? "h-16 w-14" : "h-24 w-20"
+      }`}
+    >
       <div className="relative text-center">
-        <div className="text-xs uppercase tracking-[0.2em] text-brass">{label}</div>
-        <div className="mt-1 text-lg font-semibold text-cream">{count}</div>
+        <div className={`${compact ? "text-[10px]" : "text-xs"} uppercase tracking-[0.2em] text-brass`}>{label}</div>
+        <div className={`${compact ? "mt-0.5 text-base" : "mt-1 text-lg"} font-semibold text-cream`}>{count}</div>
+      </div>
+    </div>
+  );
+}
+
+function MeldCardStack({
+  cards,
+  rank,
+}: {
+  cards: GameCardSnapshot[];
+  rank: string;
+}) {
+  if (cards.length === 0) {
+    return (
+      <div className="rounded-[1rem] border border-dashed border-white/10 px-4 py-4 text-sm text-cream/58">
+        {rank}s are on the table.
+      </div>
+    );
+  }
+
+  return (
+    <div className="overflow-hidden">
+      <div className="flex h-[126px] items-end py-1">
+        {cards.map((card, index) => {
+          const isTopCard = index === cards.length - 1;
+
+          return (
+            <div
+              key={card.id}
+              className={`playing-card-face w-[88px] rounded-[1rem] border px-2 py-2 text-left ${
+                index === 0 ? "" : "-ml-8"
+              } ${
+                isTopCard
+                  ? "border-brass/60 shadow-[0_8px_18px_rgba(0,0,0,0.18)]"
+                  : "border-black/10"
+              }`}
+              style={{
+                ...cardFaceStyle(card),
+                zIndex: index + 1,
+                transform: `translateY(${isTopCard ? "-4px" : "0px"})`,
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-[1.05rem] font-semibold leading-none" style={{ color: suitColor(card.suit) }}>
+                    {card.rank}
+                  </div>
+                  <div className="mt-0.5 text-sm leading-none" style={{ color: suitColor(card.suit) }}>
+                    {suitGlyph(card.suit)}
+                  </div>
+                </div>
+                {null}
+              </div>
+              <div
+                className={`mt-4 text-center leading-none ${card.rank === "JOKER" ? "text-[2.2rem]" : "text-3xl"}`}
+                style={{ color: suitColor(card.suit) }}
+              >
+                {suitGlyph(card.suit)}
+              </div>
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -1015,10 +1462,12 @@ function FaceDownCard({ label, count }: { label: string; count: number }) {
 
 function HandCard({
   card,
+  isNewlyDrawn,
   isSelected,
   onClick,
 }: {
   card: GameCardSnapshot;
+  isNewlyDrawn: boolean;
   isSelected: boolean;
   onClick: () => void;
 }) {
@@ -1026,29 +1475,76 @@ function HandCard({
     <button
       type="button"
       onClick={onClick}
-      className={`w-[94px] rounded-[1.35rem] border px-3 py-4 text-left shadow-card transition hover:-translate-y-1 ${
-        isSelected
-          ? "border-brass bg-brass/15"
-          : "border-white/10 bg-[linear-gradient(180deg,rgba(255,255,255,0.08),rgba(255,255,255,0.03))]"
+      className={`playing-card-face relative w-[92px] rounded-[1.4rem] border px-3 py-4 text-left shadow-card transition ${
+        isSelected && isNewlyDrawn
+          ? "z-20 -translate-y-3 border-lime-500 bg-[radial-gradient(circle_at_top_left,rgba(255,255,255,0.92),transparent_30%),linear-gradient(180deg,rgba(245,255,241,1),rgba(220,245,209,0.98))] shadow-[0_0_0_1px_rgba(132,204,22,0.45),0_10px_22px_rgba(0,0,0,0.2)]"
+          : isSelected
+            ? "z-20 -translate-y-3 border-brass"
+            : isNewlyDrawn
+              ? "border-lime-400 bg-[radial-gradient(circle_at_top_left,rgba(255,255,255,0.9),transparent_30%),linear-gradient(180deg,rgba(245,255,241,1),rgba(220,245,209,0.98))] shadow-[0_0_0_1px_rgba(163,230,53,0.35),0_10px_22px_rgba(0,0,0,0.2)] hover:-translate-y-2"
+              : "border-black/10 hover:-translate-y-2"
       }`}
+      style={
+        isNewlyDrawn
+          ? {
+              background:
+                "radial-gradient(circle at top left, rgba(255,255,255,0.9), transparent 30%), linear-gradient(180deg, rgba(245,255,241,1), rgba(220,245,209,0.98))",
+            }
+          : cardFaceStyle(card)
+      }
     >
-      <div className={`text-2xl font-semibold ${cardColor(card)}`}>{card.rank}</div>
-      <div className="mt-1 text-xs uppercase tracking-[0.2em] text-cream/70">
-        {toTitleCase(card.suit)}
+      <div className="relative flex min-h-[120px] flex-col">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <div
+              className={`font-semibold leading-none ${
+                card.rank === "JOKER"
+                  ? "text-[1.1rem]"
+                  : card.rank === "10"
+                    ? "text-[1.45rem]"
+                    : "text-[1.65rem]"
+              }`}
+              style={{ color: suitColor(card.suit) }}
+            >
+              {card.rank}
+            </div>
+            <div
+              className="mt-0.5 text-base leading-none"
+              style={{ color: suitColor(card.suit) }}
+            >
+              {suitGlyph(card.suit)}
+            </div>
+          </div>
+          {null}
+        </div>
+
+        <div className={`mt-5 flex-1 text-center leading-none ${card.rank === "JOKER" ? "text-[2.95rem]" : "text-[2.6rem]"}`} style={{ color: suitColor(card.suit) }}>
+          {suitGlyph(card.suit)}
+        </div>
+
+        <div className="mt-4 flex items-end justify-between">
+          <div />
+          {isSelected ? (
+            <div className="rounded-full bg-brass/25 px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-ink">
+              Selected
+            </div>
+          ) : null}
+        </div>
       </div>
-      <div className="mt-6 text-xs text-cream/55">{card.pointValue} pts</div>
     </button>
   );
 }
 
 function ActionButton({
   children,
+  compact = false,
   disabled,
   onClick,
   tone,
   type,
 }: {
   children: ReactNode;
+  compact?: boolean;
   disabled: boolean;
   onClick?: () => void;
   tone: "primary" | "secondary" | "ghost";
@@ -1066,7 +1562,9 @@ function ActionButton({
       type={type}
       disabled={disabled}
       onClick={onClick}
-      className={`rounded-xl px-4 py-3 font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${className}`}
+      className={`rounded-xl font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
+        compact ? "px-3 py-2 text-sm" : "px-4 py-3"
+      } ${className}`}
     >
       {children}
     </button>
@@ -1075,9 +1573,9 @@ function ActionButton({
 
 function TableStat({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-[1.2rem] border border-white/10 bg-white/5 px-4 py-3">
-      <div className="text-xs uppercase tracking-[0.2em] text-brass">{label}</div>
-      <div className="mt-2 text-lg font-semibold text-cream">{value}</div>
+    <div className="rounded-[1.2rem] border border-white/8 bg-white/[0.035] px-4 py-3">
+      <div className="text-[10px] uppercase tracking-[0.22em] text-brass/78">{label}</div>
+      <div className="mt-2 text-base font-semibold text-cream/88">{value}</div>
     </div>
   );
 }
@@ -1092,9 +1590,9 @@ function SidebarMetric({
   compact?: boolean;
 }) {
   return (
-    <div className="rounded-xl border border-white/10 bg-white/5 px-4 py-3">
-      <div className="text-xs uppercase tracking-[0.2em] text-brass">{label}</div>
-      <div className={`mt-2 ${compact ? "text-sm leading-6" : "text-base"} font-medium text-cream`}>
+    <div className="rounded-xl border border-white/8 bg-white/[0.035] px-4 py-3">
+      <div className="text-[10px] uppercase tracking-[0.22em] text-brass/78">{label}</div>
+      <div className={`mt-2 ${compact ? "text-sm leading-6" : "text-base"} font-medium text-cream/86`}>
         {value}
       </div>
     </div>
@@ -1122,6 +1620,8 @@ function buildActionNotice({
   openingPointsSoFar,
   openingPointsAfterSelection,
   selectedCardIds,
+  wildOnlySelection,
+  resolvedTargetMeldRank,
   canPickupDiscard,
   localPlayerIsFloating,
 }: {
@@ -1133,6 +1633,8 @@ function buildActionNotice({
   openingPointsSoFar: number;
   openingPointsAfterSelection: number;
   selectedCardIds: string[];
+  wildOnlySelection: boolean;
+  resolvedTargetMeldRank: string | null;
   canPickupDiscard: boolean;
   localPlayerIsFloating: boolean;
 }) {
@@ -1156,6 +1658,10 @@ function buildActionNotice({
 
   if (localPlayerZone?.pendingDiscardPickup) {
     return `Your next meld must use ${localPlayerZone.pendingDiscardPickup.topCardId} and complete ${localPlayerZone.pendingDiscardPickup.rank}s.`;
+  }
+
+  if (wildOnlySelection && !resolvedTargetMeldRank) {
+    return "Choose which existing meld should receive these wild cards before playing them.";
   }
 
   if (!localPlayerState.hasOpened) {
@@ -1214,14 +1720,103 @@ function toTitleWords(value: string) {
     .join(" ");
 }
 
-function cardColor(card: GameCardSnapshot) {
-  if (card.suit === "HEARTS" || card.suit === "DIAMONDS") {
-    return "text-red-200";
+function suitGlyph(suit: GameCardSnapshot["suit"]) {
+  const glyphs: Record<GameCardSnapshot["suit"], string> = {
+    CLUBS: "♣",
+    DIAMONDS: "♦",
+    HEARTS: "♥",
+    SPADES: "♠",
+    JOKER: "★",
+  };
+
+  return glyphs[suit];
+}
+
+function suitColor(suit: GameCardSnapshot["suit"]) {
+  const colors: Record<GameCardSnapshot["suit"], string> = {
+    CLUBS: "#0f172a",
+    SPADES: "#0f172a",
+    DIAMONDS: "#b91c1c",
+    HEARTS: "#b91c1c",
+    JOKER: "#b45309",
+  };
+
+  return colors[suit];
+}
+
+function cardFaceStyle(card: GameCardSnapshot) {
+  if (card.rank === "JOKER") {
+    return {
+      background:
+        "radial-gradient(circle at top left, rgba(255,255,255,0.9), transparent 30%), linear-gradient(180deg, rgba(255,248,237,1), rgba(247,225,191,0.99))",
+    };
   }
 
-  if (card.suit === "JOKER") {
-    return "text-brass";
+  if (card.isWild) {
+    return {
+      background:
+        "radial-gradient(circle at top left, rgba(255,255,255,0.9), transparent 30%), linear-gradient(180deg, rgba(255,250,236,1), rgba(246,232,197,0.99))",
+    };
   }
 
-  return "text-cream";
+  return {
+    background: "linear-gradient(180deg, rgba(255,255,254,1), rgba(244,237,223,0.99))",
+  };
+}
+
+function wildBadgeLabel(card: GameCardSnapshot) {
+  if (!card.isWild) {
+    return null;
+  }
+
+  return card.rank === "JOKER" ? "Joker" : "Wild 2";
+}
+
+function compareCardsForHand(left: GameCardSnapshot, right: GameCardSnapshot) {
+  const rankDifference = rankSortValue(left.rank) - rankSortValue(right.rank);
+
+  if (rankDifference !== 0) {
+    return rankDifference;
+  }
+
+  const suitDifference = suitSortValue(left.suit) - suitSortValue(right.suit);
+
+  if (suitDifference !== 0) {
+    return suitDifference;
+  }
+
+  return left.deckIndex - right.deckIndex;
+}
+
+function rankSortValue(rank: GameCardSnapshot["rank"]) {
+  const order: Record<GameCardSnapshot["rank"], number> = {
+    "3": 0,
+    "4": 1,
+    "5": 2,
+    "6": 3,
+    "7": 4,
+    "8": 5,
+    "9": 6,
+    "10": 7,
+    J: 8,
+    Q: 9,
+    K: 10,
+    A: 11,
+    "2": 12,
+    JOKER: 13,
+  };
+
+  return order[rank];
+}
+
+function suitSortValue(suit: GameCardSnapshot["suit"]) {
+  const order: Record<GameCardSnapshot["suit"], number> = {
+    CLUBS: 0,
+    DIAMONDS: 1,
+    HEARTS: 2,
+    SPADES: 3,
+    JOKER: 4,
+  };
+
+  return order[suit];
 }
