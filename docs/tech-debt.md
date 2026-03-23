@@ -81,3 +81,56 @@ After that, Prisma Client was generated manually:
 ### Notes
 
 This is environment/setup tech debt, not confirmed application-code breakage. The Prisma schema validates, TypeScript compilation succeeds, and both local `dev` and local `build` were verified successfully on 2026-03-14.
+
+## Persistent `next build` `spawn EPERM` Environment Issue
+
+### Status
+
+Open
+
+### Summary
+
+`next build` can still fail in this environment with `spawn EPERM`, even when Prisma generation succeeds and TypeScript is healthy.
+
+### What Happened
+
+Most recently observed on 2026-03-22 during a UI refactor verification pass:
+
+- `prisma generate` completed successfully
+- `next build` started normally
+- the build then failed with:
+
+```text
+Build error occurred
+[Error: spawn EPERM] { errno: -4048, code: 'EPERM', syscall: 'spawn' }
+```
+
+This happened after a separate transient Prisma DLL rename error cleared on retry, so the current persistent issue is the later `next build` process-spawn failure.
+
+### Current Interpretation
+
+- the recurring `spawn EPERM` appears environmental rather than tied to the app logic
+- it is consistent with the earlier sandbox/restricted-environment build problem
+- successful `tsc --noEmit` does not guarantee `next build` can complete in this environment
+
+### Impact
+
+- Codex-side production build verification is unreliable
+- a clean refactor can still look partially unverified here
+- build confidence depends on running the same command in a normal local shell
+
+### Likely Causes
+
+- Windows process-spawn restrictions in the current execution environment
+- sandbox limitations rather than application code defects
+- possible interaction with OneDrive or security tooling, though that is not confirmed
+
+### Recommended Follow-Up
+
+- Treat local machine `npm.cmd run build` as the source of truth for now
+- If the issue starts reproducing in a normal local shell, investigate process locks, antivirus, and OneDrive interference
+- Keep this documented separately from npm-cache and Prisma-client file-lock issues so future debugging starts in the right place
+
+### Notes
+
+As of 2026-03-22, this remains an environment-verification problem, not a confirmed regression in the Hand and Foot app itself.

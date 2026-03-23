@@ -107,6 +107,10 @@ body::after {
 
 .playing-card-face {
   position: relative;
+  background: var(
+    --card-face-background,
+    linear-gradient(180deg, rgba(255, 255, 254, 1), rgba(244, 237, 223, 0.99))
+  );
   box-shadow:
     0 10px 22px rgba(0, 0, 0, 0.24),
     inset 0 1px 0 rgba(255, 255, 255, 0.92);
@@ -119,6 +123,12 @@ body::after {
   border-radius: inherit;
   border: 1px solid rgba(54, 42, 28, 0.18);
   pointer-events: none;
+}
+
+.playing-card-rank,
+.playing-card-suit,
+.playing-card-center {
+  color: var(--card-suit-color, #0f172a);
 }
 
 .card-back {
