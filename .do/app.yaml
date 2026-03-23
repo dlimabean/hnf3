@@ -1,0 +1,51 @@
+name: hnf3
+region: nyc
+alerts:
+  - rule: DEPLOYMENT_FAILED
+services:
+  - name: web
+    github:
+      repo: dlimabean/hnf3
+      branch: main
+      deploy_on_push: true
+    dockerfile_path: Dockerfile
+    http_port: 3000
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    health_check:
+      initial_delay_seconds: 20
+      period_seconds: 10
+      timeout_seconds: 5
+      success_threshold: 1
+      failure_threshold: 3
+      http_path: /api/health
+      port: 3000
+    envs:
+      - key: NODE_ENV
+        value: production
+        scope: RUN_TIME
+        type: GENERAL
+      - key: DATABASE_URL
+        value: REPLACE_WITH_DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+jobs:
+  - name: migrate
+    kind: PRE_DEPLOY
+    github:
+      repo: dlimabean/hnf3
+      branch: main
+      deploy_on_push: true
+    dockerfile_path: Dockerfile
+    run_command: npx prisma migrate deploy
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    envs:
+      - key: NODE_ENV
+        value: production
+        scope: RUN_TIME
+        type: GENERAL
+      - key: DATABASE_URL
+        value: REPLACE_WITH_DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
