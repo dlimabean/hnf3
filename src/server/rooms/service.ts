@@ -1836,6 +1836,7 @@ function formatRoomResponse(room: {
   seats: Array<{
     seatIndex: number;
     playerId: string;
+    isConnected: boolean;
     player: {
       displayName: string;
     };
@@ -1883,6 +1884,7 @@ function formatRoomResponse(room: {
       seatIndex: seat.seatIndex,
       playerId: seat.playerId,
       displayName: seat.player.displayName,
+      isConnected: seat.isConnected,
     })),
     match: room.match
       ? {

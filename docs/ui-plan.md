@@ -1,5 +1,9 @@
 # MVP UI Plan
 
+Related follow-up:
+
+- `docs/table-ui-architecture.md` for the broader seat/team/center layout model that should guide future 4-player and mobile-friendly design work
+
 ## Design Direction
 
 The MVP should look like a clean digital tabletop, not a realistic 3D card table.

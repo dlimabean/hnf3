@@ -66,7 +66,7 @@ export function DiscardPileStack({
       className={`rounded-[1.6rem] border p-4 shadow-card transition ${
         isPickupLegal
           ? "border-brass/55 bg-[linear-gradient(180deg,rgba(200,169,107,0.12),rgba(29,19,11,0.2))] shadow-[0_0_26px_rgba(200,169,107,0.16)]"
-          : "border-white/12 bg-[linear-gradient(180deg,rgba(19,24,20,0.5),rgba(7,10,8,0.36))]"
+          : "border-brass/25 bg-[linear-gradient(180deg,rgba(19,24,20,0.5),rgba(7,10,8,0.36))]"
       }`}
     >
       <div className="flex items-center justify-between gap-3">

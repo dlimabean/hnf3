@@ -82,6 +82,36 @@ After that, Prisma Client was generated manually:
 
 This is environment/setup tech debt, not confirmed application-code breakage. The Prisma schema validates, TypeScript compilation succeeds, and both local `dev` and local `build` were verified successfully on 2026-03-14.
 
+## Production Deploy Safety And Repeatability
+
+### Status
+
+Open
+
+### Summary
+
+The production deployment on the Droplet now works, but the current setup should be made safer and easier to repeat.
+
+### Current Gaps
+
+- The app is currently running under `root` via `systemd`
+- Deployment is still a manual sequence of `git pull`, dependency install, Prisma migrate, build, and service restart
+- Nginx is using a custom `/etc/nginx/nginx.conf` layout, which makes config changes easier to miss than a more standard include-based setup
+
+### Recommended Follow-Up
+
+- Create a dedicated non-root app user for the `hnf3` service
+- Add a small deployment script so updates are consistent and low-risk
+- Document the exact production update flow in the repo
+- Consider normalizing the server's Node.js installation so `systemd` does not depend on an `nvm`-managed path under `/root`
+
+### Suggested Resolution Path
+
+1. Create a dedicated Unix user for the app and update the `systemd` service to run as that user.
+2. Add a deploy script that runs `git pull`, `npm install`, `npx prisma migrate deploy`, `npm run build`, and `systemctl restart hnf3`.
+3. Store the production deploy steps in a checked-in runbook.
+4. Revisit the Nginx layout so future site additions follow one predictable pattern.
+
 ## Persistent `next build` `spawn EPERM` Environment Issue
 
 ### Status
