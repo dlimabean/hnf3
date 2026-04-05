@@ -16,7 +16,7 @@ export function TeamZone({
 }) {
   return (
     <section
-      className={`rounded-[1.75rem] border p-4 ${
+      className={`rounded-[1.75rem] border px-4 pt-4 pb-6 ${
         highlight
           ? "border-brass/60 bg-[linear-gradient(180deg,rgba(200,169,107,0.12),rgba(0,0,0,0.16))] shadow-[0_0_26px_rgba(200,169,107,0.14)]"
           : "border-white/10 bg-black/20"
@@ -36,26 +36,18 @@ export function TeamZone({
         ) : null}
       </div>
 
-      <div className="mt-4 flex flex-wrap gap-3">
+      <div className="mt-7 inline-flex max-w-full flex-wrap items-start gap-4 pl-5">
         {melds.length > 0 ? (
           melds.map((meld) => (
-            <div
-              key={`${label}-${meld.rank}-${meld.cardIds.join("-")}`}
-              className="rounded-[1.25rem] border border-white/10 bg-white/5 px-4 py-3"
-            >
-              <div className="flex items-center justify-between gap-3">
-                <div className="text-[10px] uppercase tracking-[0.18em] text-cream/45">
-                  {redBooks.includes(meld.rank) ? "Book Ready" : "Building"}
-                </div>
-                {meld.isRedBook ? (
+            <div key={`${label}-${meld.rank}-${meld.cardIds.join("-")}`} className="flex flex-col gap-2">
+              {meld.isRedBook || redBooks.includes(meld.rank) ? (
+                <div className="flex">
                   <div className="rounded-full bg-brass/20 px-2 py-1 text-[9px] font-semibold uppercase tracking-[0.18em] text-brass">
-                    Red Book
+                    {meld.isRedBook ? "Red Book" : "Book Ready"}
                   </div>
-                ) : null}
-              </div>
-              <div className={meld.isRedBook ? "mt-3" : "mt-2"}>
-                <MeldCardStack cards={meld.cards ?? []} rank={meld.rank} />
-              </div>
+                </div>
+              ) : null}
+              <MeldCardStack cards={meld.cards ?? []} rank={meld.rank} />
             </div>
           ))
         ) : (

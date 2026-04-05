@@ -20,20 +20,20 @@ export function MeldCardStack({
   const sortedCards = sortMeldCards(cards);
 
   return (
-    <div className="overflow-hidden">
-      <div className="flex h-[126px] items-end py-1">
+    <div className="overflow-visible">
+      <div className="flex h-[146px] items-end py-2">
         {sortedCards.map((card, index) => {
           const isTopCard = index === sortedCards.length - 1;
 
           return (
             <div
               key={card.id}
-              className={index === 0 ? "" : "-ml-8"}
+              className={index === 0 ? "" : "-ml-7"}
               style={{ transform: `translateY(${isTopCard ? "-4px" : "0px"})`, zIndex: index + 1 }}
             >
               <CardFace
                 card={card}
-                className={`w-[88px] rounded-[1rem] px-2 py-2 ${
+                className={`w-[80px] rounded-[1rem] px-2 py-2 ${
                   isTopCard
                     ? "border-brass/60 shadow-[0_8px_18px_rgba(0,0,0,0.18)]"
                     : "border-black/10"

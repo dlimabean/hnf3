@@ -67,6 +67,10 @@ export interface PlayerZoneState {
   hasOpened: boolean;
   openingPointsThisTurn: number;
   hasPickedUpDiscardThisTurn: boolean;
+  discardPickupHistoryThisTurn: null | {
+    pickedCardIds: string[];
+    sourceStackKey: "handCards" | "footCards";
+  };
   meldHistoryThisTurn: MeldHistoryEntry[];
   pendingDiscardPickup: null | {
     rank: Rank;

@@ -9,6 +9,7 @@ export function LocalHandArea({
   canDiscard,
   canMeld,
   canUndoMeld,
+  canUndoPickup,
   displayName,
   footCount,
   inferredTargetMeldRank,
@@ -16,6 +17,7 @@ export function LocalHandArea({
   isMelding,
   isMyTurn,
   isUndoing,
+  isUndoingPickup,
   lastDrawnCardId,
   localPlayerIsFloating,
   onDiscard,
@@ -23,6 +25,7 @@ export function LocalHandArea({
   onToggleCard,
   onToggleTargetMeldRank,
   onUndoMeld,
+  onUndoPickup,
   resolvedTargetMeldRank,
   selectedCardIds,
   selectedNaturalCount,
@@ -34,6 +37,7 @@ export function LocalHandArea({
   canDiscard: boolean;
   canMeld: boolean;
   canUndoMeld: boolean;
+  canUndoPickup: boolean;
   displayName: string;
   footCount: number;
   inferredTargetMeldRank: string | null;
@@ -41,6 +45,7 @@ export function LocalHandArea({
   isMelding: boolean;
   isMyTurn: boolean;
   isUndoing: boolean;
+  isUndoingPickup: boolean;
   lastDrawnCardId: string | null;
   localPlayerIsFloating: boolean;
   onDiscard: () => void;
@@ -48,6 +53,7 @@ export function LocalHandArea({
   onToggleCard: (cardId: string) => void;
   onToggleTargetMeldRank: (rank: string) => void;
   onUndoMeld: () => void;
+  onUndoPickup: () => void;
   resolvedTargetMeldRank: string | null;
   selectedCardIds: string[];
   selectedNaturalCount: number;
@@ -61,13 +67,18 @@ export function LocalHandArea({
           <h3 className="text-3xl font-semibold text-cream">{displayName}</h3>
           {isMyTurn ? <StatusPill active>Your Turn</StatusPill> : null}
           <div className="flex flex-wrap gap-2">
-            <ActionButton compact disabled={!canMeld || isUndoing || isDiscarding || isMelding} tone="secondary" onClick={onMeld} type="button">
+            <ActionButton compact disabled={!canMeld || isUndoing || isUndoingPickup || isDiscarding || isMelding} tone="secondary" onClick={onMeld} type="button">
               {isMelding ? "Playing..." : "Play Selected Meld"}
             </ActionButton>
-            <ActionButton compact disabled={!canUndoMeld || isUndoing || isDiscarding || isMelding} tone="ghost" onClick={onUndoMeld} type="button">
+            <ActionButton compact disabled={!canUndoMeld || isUndoing || isUndoingPickup || isDiscarding || isMelding} tone="ghost" onClick={onUndoMeld} type="button">
               {isUndoing ? "Undoing..." : "Undo Last Meld"}
             </ActionButton>
-            <ActionButton compact disabled={!canDiscard || isUndoing || isDiscarding || isMelding} tone="ghost" onClick={onDiscard} type="button">
+            {canUndoPickup || isUndoingPickup ? (
+              <ActionButton compact disabled={!canUndoPickup || isUndoing || isUndoingPickup || isDiscarding || isMelding} tone="ghost" onClick={onUndoPickup} type="button">
+                {isUndoingPickup ? "Undoing..." : "Undo Pickup"}
+              </ActionButton>
+            ) : null}
+            <ActionButton compact disabled={!canDiscard || isUndoing || isUndoingPickup || isDiscarding || isMelding} tone="ghost" onClick={onDiscard} type="button">
               {isDiscarding ? "Discarding..." : "Discard Selected Card"}
             </ActionButton>
           </div>
@@ -78,7 +89,7 @@ export function LocalHandArea({
           ) : null}
         </div>
 
-        {footCount > 0 ? (
+        {footCount > 0 && activeStack !== "FOOT" ? (
           <div className="rounded-[1.2rem] border border-white/10 bg-white/5 px-3 py-2">
             <div className="flex items-center gap-3">
               <FaceDownCard compact label="Foot" count={footCount} />

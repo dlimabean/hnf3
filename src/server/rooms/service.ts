@@ -17,6 +17,7 @@ import type {
   DrawCardInput,
   JoinRoomInput,
   PlayMeldInput,
+  UndoDiscardPickupInput,
   UndoLastMeldInput,
 } from "./schemas";
 
@@ -395,12 +396,9 @@ export async function drawCardByRoomCode(code: string, input: DrawCardInput) {
     }
 
     if (input.source === "discard") {
-      if (actingPlayerState.activeStack !== "HAND") {
-        throw new RoomServiceError(
-          409,
-          "Discard-pile pickup is only supported while playing from hand.",
-        );
-      }
+      const pickupStackKey =
+        actingPlayerState.activeStack === "FOOT" ? "footCards" : "handCards";
+      const pickupStack = playerZone[pickupStackKey];
 
       if (roundState.discardPile.length < GAME_CONFIG.discardPickupCount) {
         throw new RoomServiceError(
@@ -415,28 +413,32 @@ export async function drawCardByRoomCode(code: string, input: DrawCardInput) {
         throw new RoomServiceError(409, "The top discard cannot be picked up.");
       }
 
-      const matchingNaturalsInHand = playerZone.handCards.filter(
+      const matchingNaturalsInActiveStack = pickupStack.filter(
         (card) => !card.isWild && card.rank === topDiscard.rank,
       );
-      const wildCardsInHand = playerZone.handCards.filter((card) => card.isWild);
+      const wildCardsInActiveStack = pickupStack.filter((card) => card.isWild);
 
-      if (matchingNaturalsInHand.length < 1) {
+      if (matchingNaturalsInActiveStack.length < 1) {
         throw new RoomServiceError(
           409,
-          "Discard pickup requires at least one matching natural card in hand for the top discard.",
+          "Discard pickup requires at least one matching natural card in the active stack for the top discard.",
         );
       }
 
-      if (matchingNaturalsInHand.length + wildCardsInHand.length < 2) {
+      if (matchingNaturalsInActiveStack.length + wildCardsInActiveStack.length < 2) {
         throw new RoomServiceError(
           409,
-          "Discard pickup requires two support cards in hand: at least one matching natural plus one additional natural or wild card.",
+          "Discard pickup requires two support cards in the active stack: at least one matching natural plus one additional natural or wild card.",
         );
       }
 
       const pickedCards = roundState.discardPile.splice(-GAME_CONFIG.discardPickupCount);
-      playerZone.handCards.push(...pickedCards);
+      pickupStack.push(...pickedCards);
       playerZone.hasPickedUpDiscardThisTurn = true;
+      playerZone.discardPickupHistoryThisTurn = {
+        pickedCardIds: pickedCards.map((card) => card.id),
+        sourceStackKey: pickupStackKey,
+      };
       playerZone.pendingDiscardPickup = {
         rank: topDiscard.rank,
         topCardId: topDiscard.id,
@@ -460,9 +462,14 @@ export async function drawCardByRoomCode(code: string, input: DrawCardInput) {
         where: {
           id: actingPlayerState.id,
         },
-        data: {
-          handCount: { increment: pickedCards.length },
-        },
+        data:
+          pickupStackKey === "footCards"
+            ? {
+                footCount: { increment: pickedCards.length },
+              }
+            : {
+                handCount: { increment: pickedCards.length },
+              },
       });
 
       await tx.gameEvent.create({
@@ -518,7 +525,7 @@ export async function drawCardByRoomCode(code: string, input: DrawCardInput) {
         room: formatRoomResponse(updatedRoom),
         draw: {
           source: input.source,
-          targetStack: "HAND",
+          targetStack: pickupStackKey === "footCards" ? "FOOT" : "HAND",
           card: topDiscard,
         },
         status: "discard_picked_up" as const,
@@ -765,6 +772,7 @@ export async function discardCardByRoomCode(code: string, input: DiscardCardInpu
     for (const zone of Object.values(roundState.playerZones)) {
       zone.openingPointsThisTurn = 0;
       zone.hasPickedUpDiscardThisTurn = false;
+      zone.discardPickupHistoryThisTurn = null;
       zone.meldHistoryThisTurn = [];
       zone.pendingDiscardPickup = null;
     }
@@ -1227,6 +1235,7 @@ export async function playMeldByRoomCode(code: string, input: PlayMeldInput) {
       for (const zone of Object.values(roundState.playerZones)) {
         zone.openingPointsThisTurn = 0;
         zone.hasPickedUpDiscardThisTurn = false;
+        zone.discardPickupHistoryThisTurn = null;
         zone.meldHistoryThisTurn = [];
         zone.pendingDiscardPickup = null;
       }
@@ -1604,6 +1613,194 @@ export async function undoLastMeldByRoomCode(code: string, input: UndoLastMeldIn
   });
 }
 
+export async function undoDiscardPickupByRoomCode(code: string, input: UndoDiscardPickupInput) {
+  return prisma.$transaction(async (tx) => {
+    const room = await tx.room.findUnique({
+      where: { code: code.toUpperCase() },
+      include: {
+        seats: {
+          include: {
+            player: true,
+          },
+          orderBy: {
+            seatIndex: "asc",
+          },
+        },
+        match: {
+          include: {
+            scores: true,
+            rounds: {
+              include: {
+                playerStates: {
+                  orderBy: {
+                    seatIndex: "asc",
+                  },
+                },
+                roundState: true,
+              },
+              orderBy: {
+                roundNumber: "asc",
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!room || !room.match) {
+      throw new RoomServiceError(404, "Room not found.");
+    }
+
+    if (room.status !== RoomStatus.IN_PROGRESS) {
+      throw new RoomServiceError(409, "Room is not currently in progress.");
+    }
+
+    const seat = room.seats.find((candidate) => candidate.playerId === input.playerId);
+
+    if (!seat) {
+      throw new RoomServiceError(404, "Player is not seated in this room.");
+    }
+
+    const currentRound = room.match.rounds.at(-1);
+
+    if (!currentRound || !currentRound.roundState) {
+      throw new RoomServiceError(409, "No active round state was found.");
+    }
+
+    if (seat.seatIndex !== currentRound.roundState.currentTurnSeat) {
+      throw new RoomServiceError(409, "It is not this player's turn.");
+    }
+
+    if (currentRound.roundState.turnPhase === TurnPhase.WAITING_FOR_DRAW) {
+      throw new RoomServiceError(409, "There is no discard pickup to undo before drawing.");
+    }
+
+    const roundState = parseRoundStateSnapshot(currentRound.roundState);
+    const actingPlayerState = currentRound.playerStates.find(
+      (playerState) => playerState.seatIndex === seat.seatIndex,
+    );
+
+    if (!actingPlayerState) {
+      throw new RoomServiceError(500, "Active player state is missing.");
+    }
+
+    const playerZone = roundState.playerZones[String(seat.seatIndex)];
+
+    if (!playerZone) {
+      throw new RoomServiceError(500, "Player zone is missing from round state.");
+    }
+
+    const pickupHistory = playerZone.discardPickupHistoryThisTurn;
+
+    if (!pickupHistory || pickupHistory.pickedCardIds.length === 0 || !playerZone.hasPickedUpDiscardThisTurn) {
+      throw new RoomServiceError(409, "There is no discard pickup from this turn to undo.");
+    }
+
+    if (playerZone.meldHistoryThisTurn.length > 0) {
+      throw new RoomServiceError(
+        409,
+        "Undo any melds made after picking up discard before undoing the pickup.",
+      );
+    }
+
+    const sourceStack = playerZone[pickupHistory.sourceStackKey];
+    const sourceCardsById = new Map(sourceStack.map((card) => [card.id, card]));
+    const pickedCards = pickupHistory.pickedCardIds.map((cardId) => sourceCardsById.get(cardId) ?? null);
+
+    if (pickedCards.some((card) => card === null)) {
+      throw new RoomServiceError(
+        409,
+        "Undo pickup is only available after all picked-up cards are back in hand.",
+      );
+    }
+
+    if (pickupHistory.sourceStackKey === "footCards") {
+      playerZone.footCards = playerZone.footCards.filter(
+        (card) => !pickupHistory.pickedCardIds.includes(card.id),
+      );
+    } else {
+      playerZone.handCards = playerZone.handCards.filter(
+        (card) => !pickupHistory.pickedCardIds.includes(card.id),
+      );
+    }
+    roundState.discardPile.push(...(pickedCards as GameCard[]));
+    playerZone.hasPickedUpDiscardThisTurn = false;
+    playerZone.discardPickupHistoryThisTurn = null;
+    playerZone.pendingDiscardPickup = null;
+    roundState.turnPhase = TurnPhase.WAITING_FOR_DRAW;
+
+    await tx.roundState.update({
+      where: {
+        roundId: currentRound.id,
+      },
+      data: {
+        discardPile: roundState.discardPile as unknown as Prisma.InputJsonValue,
+        playerZones: roundState.playerZones as unknown as Prisma.InputJsonValue,
+        turnPhase: TurnPhase.WAITING_FOR_DRAW,
+        lastActionAt: new Date(),
+      },
+    });
+
+    await tx.roundPlayerState.update({
+      where: {
+        id: actingPlayerState.id,
+      },
+      data:
+        pickupHistory.sourceStackKey === "footCards"
+          ? {
+              footCount: { decrement: pickupHistory.pickedCardIds.length },
+            }
+          : {
+              handCount: { decrement: pickupHistory.pickedCardIds.length },
+            },
+    });
+
+    const updatedRoom = await tx.room.findUnique({
+      where: { id: room.id },
+      include: {
+        seats: {
+          include: {
+            player: true,
+          },
+          orderBy: {
+            seatIndex: "asc",
+          },
+        },
+        match: {
+          include: {
+            scores: true,
+            rounds: {
+              include: {
+                playerStates: {
+                  orderBy: {
+                    seatIndex: "asc",
+                  },
+                },
+                roundState: true,
+              },
+              orderBy: {
+                roundNumber: "asc",
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!updatedRoom) {
+      throw new RoomServiceError(500, "Unable to reload room after undoing discard pickup.");
+    }
+
+    return {
+      room: formatRoomResponse(updatedRoom),
+      pickup: {
+        cardIds: pickupHistory.pickedCardIds,
+      },
+      status: "discard_pickup_undone" as const,
+    };
+  });
+}
+
 export async function seedDiscardPickupScenarioByRoomCode(code: string) {
   return prisma.$transaction(async (tx) => {
     const room = await tx.room.findUnique({
@@ -1731,6 +1928,7 @@ export async function seedDiscardPickupScenarioByRoomCode(code: string) {
 
     for (const zone of Object.values(roundState.playerZones)) {
       zone.hasPickedUpDiscardThisTurn = false;
+      zone.discardPickupHistoryThisTurn = null;
       zone.meldHistoryThisTurn = [];
       zone.pendingDiscardPickup = null;
     }

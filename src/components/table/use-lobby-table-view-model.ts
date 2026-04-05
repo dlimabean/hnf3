@@ -12,6 +12,10 @@ export type PlayerZoneSnapshot = {
   hasOpened: boolean;
   openingPointsThisTurn: number;
   hasPickedUpDiscardThisTurn: boolean;
+  discardPickupHistoryThisTurn: null | {
+    pickedCardIds: string[];
+    sourceStackKey: "handCards" | "footCards";
+  };
   meldHistoryThisTurn: Array<{
     cardIds: string[];
     rank: string;
@@ -159,19 +163,20 @@ export function useLobbyTableViewModel({
       localPlayerState?.hasOpened ? openingPointsSoFar : openingPointsSoFar + selectedPoints;
     const canDraw = isMyTurn && currentRound?.roundState?.turnPhase === "WAITING_FOR_DRAW";
     const topDiscard = currentRound?.roundState?.topDiscard ?? null;
-    const matchingNaturalsInHand =
-      topDiscard && localPlayerZone
-        ? localPlayerZone.handCards.filter((card) => !card.isWild && card.rank === topDiscard.rank)
+    const activeStackCards = localPlayerZone ? localPlayerZone[currentStackKey] : [];
+    const matchingNaturalsInActiveStack =
+      topDiscard
+        ? activeStackCards.filter((card) => !card.isWild && card.rank === topDiscard.rank)
         : [];
-    const wildCardsInHand = localPlayerZone ? localPlayerZone.handCards.filter((card) => card.isWild) : [];
+    const wildCardsInActiveStack = activeStackCards.filter((card) => card.isWild);
     const canPickupDiscard =
       canDraw &&
       (currentRound?.roundState?.discardPileCount ?? 0) >= 5 &&
-      localPlayerState?.activeStack === "HAND" &&
+      localPlayerState?.activeStack !== "FINISHED" &&
       !!topDiscard &&
       !topDiscard.isWild &&
-      matchingNaturalsInHand.length >= 1 &&
-      matchingNaturalsInHand.length + wildCardsInHand.length >= 2;
+      matchingNaturalsInActiveStack.length >= 1 &&
+      matchingNaturalsInActiveStack.length + wildCardsInActiveStack.length >= 2;
     const canMeld =
       isMyTurn &&
       currentRound?.roundState?.turnPhase !== "WAITING_FOR_DRAW" &&
@@ -185,6 +190,19 @@ export function useLobbyTableViewModel({
       isMyTurn &&
       currentRound?.roundState?.turnPhase !== "WAITING_FOR_DRAW" &&
       (localPlayerZone?.meldHistoryThisTurn?.length ?? 0) > 0;
+    const pickupHistory = localPlayerZone?.discardPickupHistoryThisTurn ?? null;
+    const pickedUpDiscardCardIds = pickupHistory?.pickedCardIds ?? [];
+    const pickupSourceCardIds = new Set(
+      pickupHistory
+        ? localPlayerZone?.[pickupHistory.sourceStackKey].map((card) => card.id) ?? []
+        : [],
+    );
+    const canUndoPickup =
+      isMyTurn &&
+      currentRound?.roundState?.turnPhase !== "WAITING_FOR_DRAW" &&
+      (localPlayerZone?.meldHistoryThisTurn.length ?? 0) === 0 &&
+      pickedUpDiscardCardIds.length > 0 &&
+      pickedUpDiscardCardIds.every((cardId) => pickupSourceCardIds.has(cardId));
     const localPlayerIsFloating =
       !!localPlayerState &&
       !localPlayerState.hasRedBook &&
@@ -246,6 +264,7 @@ export function useLobbyTableViewModel({
       canMeld,
       canPickupDiscard,
       canUndoMeld,
+      canUndoPickup,
       currentRound,
       inferredTargetMeldRank,
       isMyTurn,

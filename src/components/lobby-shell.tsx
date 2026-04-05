@@ -20,6 +20,7 @@ type LoadingAction =
   | "seed"
   | "draw"
   | "pickup"
+  | "undoPickup"
   | "meld"
   | "undo"
   | "discard"
@@ -50,6 +51,7 @@ export function LobbyShell() {
     canMeld,
     canPickupDiscard,
     canUndoMeld,
+    canUndoPickup,
     currentRound,
     eastSeatView,
     inferredTargetMeldRank,
@@ -508,6 +510,18 @@ export function LobbyShell() {
     );
   }
 
+  async function handleUndoPickup() {
+    if (!roomResponse?.room.code || !southSeatView.seat) {
+      return;
+    }
+
+    await submitAction(
+      `/api/rooms/${roomResponse.room.code}/draw/undo`,
+      { playerId: southSeatView.seat.playerId },
+      "undoPickup",
+    );
+  }
+
   async function handleMeld() {
     if (!roomResponse?.room.code || !southSeatView.seat || selectedCardIds.length === 0) {
       return;
@@ -734,6 +748,7 @@ export function LobbyShell() {
                 canDiscard={canDiscard}
                 canMeld={canMeld}
                 canUndoMeld={canUndoMeld}
+                canUndoPickup={canUndoPickup}
                 displayName={southSeatView.seat.displayName}
                 footCount={southSeatView.playerState.footCount}
                 inferredTargetMeldRank={inferredTargetMeldRank}
@@ -741,6 +756,7 @@ export function LobbyShell() {
                 isMelding={loadingAction === "meld"}
                 isMyTurn={isMyTurn}
                 isUndoing={loadingAction === "undo"}
+                isUndoingPickup={loadingAction === "undoPickup"}
                 lastDrawnCardId={lastDrawnCardId}
                 localPlayerIsFloating={localPlayerIsFloating}
                 onDiscard={handleDiscard}
@@ -750,6 +766,7 @@ export function LobbyShell() {
                   setTargetMeldRank((current) => (current === rank ? null : rank))
                 }
                 onUndoMeld={handleUndoMeld}
+                onUndoPickup={handleUndoPickup}
                 resolvedTargetMeldRank={resolvedTargetMeldRank}
                 selectedCardIds={selectedCardIds}
                 selectedNaturalCount={selectedNaturalCards.length}
